@@ -1,0 +1,218 @@
+"""Costruzione del piano di spostamento (nessuna modifica al disco).
+
+Fasi di `build_plan`: scansione -> raggruppamento file principale + sidecar ->
+data (cascata) -> hash e rilevamento duplicati -> `finalize` (assegna i percorsi di
+arrivo). `finalize` è rieseguibile: la GUI lo richiama quando cambia l'azione sui
+duplicati, perché `sposta` e `tieni entrambi` cambiano i nomi riservati.
+"""
+
+import os
+from datetime import datetime
+from itertools import count
+from pathlib import Path
+from typing import Callable, Dict, Iterator, List, Optional, Set, Tuple
+
+from . import scanner
+from .dates import DateResolver
+from .formats import LIVE_PHOTO_EXTENSION, is_photo
+from .hashing import HashCache
+from .models import (ROLE_MAIN, ROLE_SIDECAR, DateSource, DupAction, EntryStatus,
+                     Plan, PlanEntry)
+
+ProgressFn = Callable[[int, int, Path], None]
+
+
+def resolve_dest(source: Path, dest: Optional[str]) -> Path:
+    """Destinazione effettiva: quella indicata, altrimenti la cartella di origine."""
+    return Path(dest).expanduser() if dest and str(dest).strip() else Path(source)
+
+
+def _group_files(scan: scanner.ScanResult) -> List[Tuple[Path, List[Path]]]:
+    """Abbina ogni file principale ai suoi sidecar (stesso nome base, stessa cartella).
+
+    Principale = la prima foto del nome base (per estensione); se non c'è alcuna foto,
+    il primo video. Sono sidecar `.xmp`/`.aae` e, solo se c'è una foto, il `.mov`
+    abbinato (Live Photo). Sidecar senza principale restano fuori (non vengono toccati).
+    """
+    buckets: Dict[Tuple[Path, str], Dict[str, List[Path]]] = {}
+    for path in scan.media:
+        bucket = buckets.setdefault((path.parent, path.stem.lower()), {"media": [], "side": []})
+        bucket["media"].append(path)
+    for path in scan.sidecars:
+        key = (path.parent, path.stem.lower())
+        if key in buckets:
+            buckets[key]["side"].append(path)
+
+    groups: List[Tuple[Path, List[Path]]] = []
+    for key in sorted(buckets):
+        # Foto prima dei video, poi per estensione: il primo è quello che "adotta" i sidecar.
+        media = sorted(buckets[key]["media"], key=lambda p: (not is_photo(p), p.suffix.lower()))
+        live = ([p for p in media if p.suffix.lower() == LIVE_PHOTO_EXTENSION and not is_photo(p)]
+                if is_photo(media[0]) else [])
+        mains = [p for p in media if p not in live]
+        for index, main in enumerate(mains):
+            side = sorted(buckets[key]["side"] + live) if index == 0 else []
+            groups.append((main, side))
+    return groups
+
+
+def _detect_duplicates(entries: List[PlanEntry], dest: Path, hasher) -> None:
+    """Calcola l'hash dei file principali e marca i duplicati (in-place).
+
+    Confronto con i file già presenti in destinazione (hashati solo se la dimensione
+    coincide con quella di un file in ingresso) e tra i file in ingresso, in ordine
+    di percorso: il primo incontrato è l'originale.
+    """
+    mains = sorted((e for e in entries if e.role == ROLE_MAIN), key=lambda e: str(e.source))
+    sizes: Set[int] = set()
+    for entry in mains:
+        sizes.add(entry.source.stat().st_size)
+    own = {e.source for e in entries}
+    seen: Dict[str, Path] = {}
+    for existing in scanner.scan_dest_media(dest, exclude=own):
+        try:
+            if existing.stat().st_size in sizes:
+                seen.setdefault(hasher(existing), existing)
+        except OSError:
+            continue
+    for entry in mains:
+        entry.hash = hasher(entry.source)
+        if entry.hash in seen:
+            entry.is_duplicate = True
+            entry.duplicate_of = seen[entry.hash]
+        else:
+            seen[entry.hash] = entry.source
+
+
+def build_plan(source, dest=None, dup_action: DupAction = DupAction.SKIP,
+               resolver: Optional[DateResolver] = None, hasher=None,
+               progress_cb: Optional[ProgressFn] = None) -> Plan:
+    """Scansiona `source` e costruisce il piano; non modifica nulla sul disco.
+
+    Parametri:
+        source: cartella di origine (obbligatoria).
+        dest: cartella di destinazione (None = come l'origine).
+        dup_action: azione globale sui duplicati.
+        resolver: `DateResolver` (iniettabile nei test).
+        hasher: callable `hasher(path) -> str` (default `HashCache`).
+        progress_cb: `cb(fatti, totale, percorso)` chiamata a ogni file analizzato.
+    """
+    source = Path(source)
+    dest_root = resolve_dest(source, str(dest) if dest else None)
+    resolver = resolver or DateResolver()
+    hasher = hasher or HashCache()
+    plan = Plan(source_root=source, dest_root=dest_root, dup_action=dup_action)
+
+    found = scanner.scan(source, dest_root)
+    groups = _group_files(found)
+    total = sum(1 + len(side) for _main, side in groups)
+    done = 0
+    for gid, (main, sidecars) in enumerate(groups):
+        when, how = resolver.resolve(main)
+        plan.entries.append(PlanEntry(main, ROLE_MAIN, gid, when, how))
+        for side in sidecars:
+            plan.entries.append(PlanEntry(side, ROLE_SIDECAR, gid, when, how))
+        done += 1 + len(sidecars)
+        if progress_cb:
+            progress_cb(done, total, main)
+
+    _detect_duplicates(plan.entries, dest_root, hasher)
+    for group in plan.groups():  # i sidecar ereditano lo stato di duplicato del principale
+        for entry in group[1:]:
+            entry.is_duplicate, entry.duplicate_of = group[0].is_duplicate, group[0].duplicate_of
+    if resolver.ffprobe_missing:
+        plan.notes.append("ffprobe non trovato: per i video si usano nome file e mtime "
+                          "(installare il pacchetto ffmpeg).")
+    finalize(plan)
+    return plan
+
+
+def _bases_dated(when: datetime) -> Iterator[str]:
+    """Nomi base per un file datato: giorno, poi giorno+ora, poi giorno+ora+contatore."""
+    day = when.strftime("%Y_%m_%d")
+    full = when.strftime("%Y_%m_%d_%H%M%S")
+    yield day
+    yield full
+    for number in count(2):
+        yield f"{full}_{number}"
+
+
+def _bases_numbered(stem: str) -> Iterator[str]:
+    """Nomi base con il nome originale, poi suffisso numerico `_1`, `_2`, ..."""
+    yield stem
+    for number in count(1):
+        yield f"{stem}_{number}"
+
+
+def _reserve(group: List[PlanEntry], folder: Path, bases: Iterator[str],
+             reserved: Set[str]) -> None:
+    """Assegna ai membri del gruppo la prima base i cui percorsi sono tutti liberi.
+
+    Un percorso è occupato se esiste su disco (e non è il file stesso) o è già stato
+    riservato in questo piano. Il principale e i sidecar condividono sempre la base.
+    """
+    own = {str(e.source) for e in group}
+    for base in bases:
+        targets = [folder / f"{base}{e.source.suffix}" for e in group]
+        taken = any(
+            str(t) in reserved or (os.path.lexists(t) and str(t) not in own) for t in targets
+        )
+        if taken:
+            continue
+        for entry, target in zip(group, targets):
+            reserved.add(str(target))
+            entry.target = target
+            entry.status = EntryStatus.IN_PLACE if target == entry.source else EntryStatus.MOVE
+        return
+
+
+def effective_action(entry: PlanEntry, plan: Plan) -> Optional[DupAction]:
+    """Azione applicabile al gruppo del principale `entry`; None se non è un duplicato."""
+    if not entry.is_duplicate:
+        return None
+    return entry.dup_action or plan.dup_action
+
+
+def finalize(plan: Plan) -> None:
+    """Assegna `target` e `status` a ogni voce, in modo deterministico.
+
+    Ordine: gruppi datati per (data, percorso), poi quelli senza data. I duplicati
+    seguono la loro azione (salta / sposta in `duplicati/` / tieni entrambi). Può
+    essere richiamata dopo ogni cambio di azione sui duplicati.
+    """
+    reserved: Set[str] = set()
+    dest = plan.dest_root
+
+    def sort_key(group: List[PlanEntry]):
+        main = group[0]
+        return (main.date is None, main.date or datetime.min, str(main.source))
+
+    for group in sorted(plan.groups(), key=sort_key):
+        main = group[0]
+        action = effective_action(main, plan)
+        for entry in group:
+            entry.target, entry.status = None, EntryStatus.MOVE
+        if action is DupAction.SKIP:
+            for entry in group:
+                entry.status = EntryStatus.SKIP_DUPLICATE
+        elif action is DupAction.MOVE:
+            _reserve(group, dest / scanner.DUPLICATES_DIR_NAME,
+                     _bases_numbered(main.source.stem), reserved)
+        elif main.date is None:
+            _reserve(group, dest / scanner.NO_DATE_DIR_NAME,
+                     _bases_numbered(main.source.stem), reserved)
+        else:
+            folder = dest / main.date.strftime("%Y_%m")
+            _reserve(group, folder, _bases_dated(main.date), reserved)
+
+
+def set_global_action(plan: Plan, action: DupAction) -> None:
+    """Cambia l'azione globale sui duplicati e ricalcola i percorsi."""
+    plan.dup_action = action
+    finalize(plan)
+
+
+def set_entry_action(plan: Plan, entry: PlanEntry, action: Optional[DupAction]) -> None:
+    """Imposta (o azzera con None) l'azione di un singolo duplicato e ricalcola."""
+    entry.dup_action = action
+    finalize(plan)

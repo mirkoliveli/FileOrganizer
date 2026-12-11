@@ -1,0 +1,28 @@
+# Normalizza i fine riga: LF nel repository e nella working copy.
+# Il progetto gira su Linux (MX Linux), lo sviluppo avviene su WSL.
+* text=auto eol=lf
+
+# Sorgenti e documentazione
+*.py    text eol=lf
+*.md    text eol=lf
+*.toml  text eol=lf
+*.txt   text eol=lf
+*.json  text eol=lf
+*.yml   text eol=lf
+*.yaml  text eol=lf
+*.sh    text eol=lf
+
+# Binari
+*.png   binary
+*.jpg   binary
+*.jpeg  binary
+*.gif   binary
+*.webp  binary
+*.heic  binary
+*.tif   binary
+*.tiff  binary
+*.mp4   binary
+*.mov   binary
+*.avi   binary
+*.mkv   binary
+*.3gp   binary

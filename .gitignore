@@ -1,0 +1,27 @@
+# Python
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+*.egg-info/
+build/
+dist/
+
+# Test e strumenti
+.pytest_cache/
+.coverage
+htmlcov/
+.mypy_cache/
+.ruff_cache/
+
+# Log e dati generati da FileOrganizer
+.fileorganizer/
+
+# Artefatti di lavoro degli agenti
+.agents/
+
+# Editor / sistema
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
