@@ -6,13 +6,16 @@ Regole di progetto:
 - Scansione, esecuzione e annullamento girano in thread di lavoro; i thread non toccano
   mai i widget: inviano messaggi a una `queue.Queue` che la GUI svuota con `after()`.
 - Flusso obbligatorio: Anteprima -> conferma -> Esegui. "Esegui" resta disabilitato
-  finché non esiste un piano valido; cambiare origine/destinazione invalida il piano.
+  finché non esiste un piano valido; cambiare origine/destinazione/operazione invalida il piano.
+- Due operazioni: "Riordina" (cartelle ANNO_MESE) e "Solo duplicati" (cerca e gestisce
+  solo le copie; l'eliminazione chiede una doppia conferma ed è definitiva).
 """
 
 import queue
 import sys
 import threading
-from typing import Optional
+from pathlib import Path
+from typing import List, Optional
 
 try:
     import tkinter as tk
@@ -23,18 +26,30 @@ except ImportError:  # python3-tk non installato
     TK_AVAILABLE = False
 
 from . import journal
+from .dedupe import build_dedupe_plan
 from .executor import execute
-from .models import DupAction
-from .planner import build_plan, resolve_dest, set_entry_action, set_global_action
+from .models import MODE_DUPLICATES, MODE_ORGANIZE, DupAction
+from .planner import (PlanCancelled, build_plan, resolve_dest, set_entry_action,
+                      set_global_action)
 from .undo import undo
-from .viewmodel import ACTION_LABELS, COLUMNS, format_rows, summary_text
+from .viewmodel import (ACTION_LABELS, COLUMNS, MODE_LABELS, available_actions, format_rows,
+                        format_size, summary_text)
 
 UNAVAILABLE_MSG = ("Tkinter non disponibile (installare python3-tk) "
                    "oppure nessun display raggiungibile. In alternativa usare la CLI: "
                    "python3 -m fileorganizer organize --help")
 POLL_MS = 100
+ASSETS_DIR = Path(__file__).resolve().parent / "assets"
+ICON_SIZES = (256, 128, 64, 48, 32)
 LABEL_TO_ACTION = {label: action for action, label in ACTION_LABELS.items()}
+LABEL_TO_MODE = {label: mode for mode, label in MODE_LABELS.items()}
 DEFAULT_LABEL = "Predefinito (globale)"
+
+
+def icon_paths() -> List[Path]:
+    """Percorsi dei PNG dell'icona (dal più grande al più piccolo) che esistono davvero."""
+    return [path for path in (ASSETS_DIR / f"icon_{size}.png" for size in ICON_SIZES)
+            if path.is_file()]
 
 
 class App:
@@ -46,19 +61,31 @@ class App:
         `root`: finestra `tk.Tk` già creata.
         """
         self.root = root
+        self._icons: list = []  # riferimenti: Tk scarta le immagini non referenziate
+        self._set_icon()
         self.plan = None
         self.busy: Optional[str] = None  # None | "plan" | "exec" | "undo"
         self.cancel_event = threading.Event()
         self.messages: "queue.Queue" = queue.Queue()
         self.source_var = tk.StringVar()
         self.dest_var = tk.StringVar()
-        self.dup_var = tk.StringVar(value=ACTION_LABELS[DupAction.SKIP])
+        self.mode_var = tk.StringVar(value=MODE_LABELS[MODE_ORGANIZE])
+        self.dup_var = tk.StringVar(value=ACTION_LABELS[DupAction.MOVE])
         self.status_var = tk.StringVar(value="Scegliere la cartella di origine.")
         self._build()
         self.source_var.trace_add("write", self._on_paths_changed)
         self.dest_var.trace_add("write", self._on_paths_changed)
         self._refresh_buttons()
         self.root.after(POLL_MS, self._poll)
+
+    def _set_icon(self) -> None:
+        """Imposta l'icona della finestra; se i file mancano o Tk non li legge, non fa nulla."""
+        try:
+            self._icons = [tk.PhotoImage(file=str(path)) for path in icon_paths()]
+            if self._icons:
+                self.root.iconphoto(True, *self._icons)
+        except tk.TclError:
+            self._icons = []
 
     # ---- costruzione widget -------------------------------------------------
     def _build(self) -> None:
@@ -72,22 +99,29 @@ class App:
         ttk.Entry(top, textvariable=self.source_var).grid(row=0, column=1, sticky="ew", padx=4)
         ttk.Button(top, text="Sfoglia…", command=lambda: self._browse(self.source_var)).grid(row=0, column=2)
         ttk.Label(top, text="Destinazione (opzionale):").grid(row=1, column=0, sticky="w")
-        ttk.Entry(top, textvariable=self.dest_var).grid(row=1, column=1, sticky="ew", padx=4)
-        ttk.Button(top, text="Sfoglia…", command=lambda: self._browse(self.dest_var)).grid(row=1, column=2)
+        self.dest_entry = ttk.Entry(top, textvariable=self.dest_var)
+        self.dest_entry.grid(row=1, column=1, sticky="ew", padx=4)
+        self.dest_btn = ttk.Button(top, text="Sfoglia…", command=lambda: self._browse(self.dest_var))
+        self.dest_btn.grid(row=1, column=2)
         ttk.Label(top, text="Vuoto = cartella di origine").grid(row=2, column=1, sticky="w", padx=4)
 
         bar = ttk.Frame(self.root, padding=(8, 0))
         bar.pack(fill="x")
-        ttk.Label(bar, text="Duplicati:").pack(side="left")
+        ttk.Label(bar, text="Operazione:").pack(side="left")
+        self.mode_box = ttk.Combobox(bar, textvariable=self.mode_var, state="readonly",
+                                     values=list(LABEL_TO_MODE), width=16)
+        self.mode_box.pack(side="left", padx=4)
+        self.mode_box.bind("<<ComboboxSelected>>", self._on_mode_changed)
+        ttk.Label(bar, text="Duplicati:").pack(side="left", padx=(8, 0))
         self.dup_box = ttk.Combobox(bar, textvariable=self.dup_var, state="readonly",
-                                    values=list(LABEL_TO_ACTION), width=22)
+                                    values=self._action_labels(MODE_ORGANIZE), width=24)
         self.dup_box.pack(side="left", padx=4)
         self.dup_box.bind("<<ComboboxSelected>>", self._on_global_action)
         self.preview_btn = ttk.Button(bar, text="Anteprima", command=self._start_preview)
         self.preview_btn.pack(side="left", padx=4)
         self.run_btn = ttk.Button(bar, text="Esegui", command=self._confirm_and_run)
         self.run_btn.pack(side="left", padx=4)
-        self.cancel_btn = ttk.Button(bar, text="Annulla", command=self._cancel_running)
+        self.cancel_btn = ttk.Button(bar, text="Interrompi", command=self._cancel_running)
         self.cancel_btn.pack(side="left", padx=4)
         self.undo_btn = ttk.Button(bar, text="Annulla ultima operazione", command=self._confirm_undo)
         self.undo_btn.pack(side="right", padx=4)
@@ -100,6 +134,7 @@ class App:
             self.tree.column(name, width=width, anchor="w")
         self.tree.tag_configure("dup", background="#fff3cd")
         self.tree.tag_configure("senzadata", background="#f8d7da")
+        self.tree.tag_configure("elimina", background="#f5b7b1")
         scroll = ttk.Scrollbar(frame, orient="vertical", command=self.tree.yview)
         self.tree.configure(yscrollcommand=scroll.set)
         self.tree.pack(side="left", fill="both", expand=True)
@@ -113,24 +148,52 @@ class App:
         ttk.Label(foot, textvariable=self.status_var).pack(anchor="w")
 
     # ---- stato e pulsanti ---------------------------------------------------
+    def _mode(self) -> str:
+        """Modalità scelta: `organize` o `duplicates`."""
+        return LABEL_TO_MODE[self.mode_var.get()]
+
+    @staticmethod
+    def _action_labels(mode: str) -> list:
+        """Etichette delle azioni sui duplicati disponibili nella modalità."""
+        return [ACTION_LABELS[action] for action in available_actions(mode)]
+
     def _dest(self):
-        """Destinazione effettiva (campo destinazione, altrimenti origine) o None senza origine."""
+        """Destinazione effettiva o None senza origine.
+
+        In "Solo duplicati" non c'è destinazione separata: si lavora nella cartella di origine.
+        """
         source = self.source_var.get().strip()
         if not source:
             return None
+        if self._mode() == MODE_DUPLICATES:
+            return resolve_dest(source, None)
         return resolve_dest(source, self.dest_var.get())
 
     def _refresh_buttons(self) -> None:
         """Abilita/disabilita i pulsanti in base a origine, piano e attività in corso."""
         idle = self.busy is None
         self.preview_btn.state(["!disabled"] if idle and self.source_var.get().strip() else ["disabled"])
-        can_run = idle and self.plan is not None and bool(self.plan.to_move())
+        can_run = idle and self.plan is not None and self.plan.has_work()
         self.run_btn.state(["!disabled"] if can_run else ["disabled"])
-        self.cancel_btn.state(["!disabled"] if self.busy == "exec" else ["disabled"])
+        self.cancel_btn.state(["!disabled"] if self.busy in ("plan", "exec") else ["disabled"])
         dest = self._dest()
         can_undo = idle and dest is not None and journal.last_log(dest) is not None
         self.undo_btn.state(["!disabled"] if can_undo else ["disabled"])
         self.dup_box.state(["!disabled"] if idle else ["disabled"])
+        self.mode_box.state(["!disabled"] if idle else ["disabled"])
+        free_dest = idle and self._mode() == MODE_ORGANIZE
+        self.dest_entry.state(["!disabled"] if free_dest else ["disabled"])
+        self.dest_btn.state(["!disabled"] if free_dest else ["disabled"])
+
+    def _on_mode_changed(self, _event=None) -> None:
+        """Cambio operazione: azioni sui duplicati della nuova modalità, piano scartato."""
+        labels = self._action_labels(self._mode())
+        self.dup_box.configure(values=labels)
+        self.dup_var.set(labels[0])
+        self.plan = None
+        self._fill_tree()
+        self.status_var.set("Operazione cambiata: generare una nuova anteprima.")
+        self._refresh_buttons()
 
     def _on_paths_changed(self, *_args) -> None:
         """Cambiando origine/destinazione il piano non è più valido: serve una nuova anteprima."""
@@ -178,10 +241,22 @@ class App:
         source = self.source_var.get().strip()
         dest = self._dest()
         action = LABEL_TO_ACTION[self.dup_var.get()]
+        mode = self._mode()
+        self.cancel_event = threading.Event()
+        cancel = self.cancel_event
         self.status_var.set("Scansione in corso…")
 
         def task():
-            plan = build_plan(source, dest, dup_action=action, progress_cb=self._progress_cb)
+            try:
+                if mode == MODE_DUPLICATES:
+                    plan = build_dedupe_plan(source, action, progress_cb=self._progress_cb,
+                                             cancel_event=cancel)
+                else:
+                    plan = build_plan(source, dest, dup_action=action,
+                                      progress_cb=self._progress_cb, cancel_event=cancel)
+            except PlanCancelled:
+                self.messages.put(("plan_cancelled",))
+                return
             self.messages.put(("plan", plan))
 
         self._start_worker("plan", task)
@@ -203,8 +278,9 @@ class App:
             return
         menu = tk.Menu(self.root, tearoff=0)
         menu.add_command(label=DEFAULT_LABEL, command=lambda: self._set_row_action(entry, None))
-        for label, action in LABEL_TO_ACTION.items():
-            menu.add_command(label=label, command=lambda a=action: self._set_row_action(entry, a))
+        for action in available_actions(self.plan.mode):
+            menu.add_command(label=ACTION_LABELS[action],
+                             command=lambda a=action: self._set_row_action(entry, a))
         menu.tk_popup(event.x_root, event.y_root)
 
     def _set_row_action(self, entry, action) -> None:
@@ -216,14 +292,13 @@ class App:
     # ---- esecuzione ---------------------------------------------------------
     def _confirm_and_run(self) -> None:
         """Chiede conferma (mostrando i conteggi) e avvia l'esecuzione in un thread."""
-        if self.plan is None or not self.plan.to_move():
+        if self.plan is None or not self.plan.has_work():
             return
-        if not messagebox.askyesno("Conferma", "Eseguire lo spostamento?\n\n"
-                                   + summary_text(self.plan.summary())):
+        if not self._confirmed(self.plan):
             return
         self.cancel_event = threading.Event()
         plan, cancel = self.plan, self.cancel_event
-        self.status_var.set("Spostamento in corso…")
+        self.status_var.set("Elaborazione in corso…")
 
         def task():
             result = execute(plan, progress_cb=self._progress_cb, cancel_event=cancel)
@@ -231,9 +306,30 @@ class App:
 
         self._start_worker("exec", task)
 
+    @staticmethod
+    def _confirmed(plan) -> bool:
+        """Conferma prima di toccare i file. Con eliminazioni la conferma è doppia."""
+        summary = plan.summary()
+        if not summary["eliminati"]:
+            return messagebox.askyesno("Conferma", "Eseguire lo spostamento?\n\n"
+                                       + summary_text(summary))
+        if not messagebox.askyesno(
+                "Conferma eliminazione",
+                f"Verranno eliminati definitivamente {summary['eliminati']} file "
+                f"(spazio recuperato: {format_size(summary['spazio'])}).\n\n"
+                "Prima di ogni eliminazione si ricontrolla byte per byte che esista "
+                "ancora una copia identica.\n\n" + summary_text(summary) + "\n\nContinuare?",
+                icon="warning"):
+            return False
+        return messagebox.askyesno(
+            "Ultima conferma",
+            "L'eliminazione è DEFINITIVA e NON si può annullare.\n"
+            "I file non finiscono nel cestino.\n\nEliminare davvero?",
+            icon="warning", default="no")
+
     def _cancel_running(self) -> None:
-        """Pulsante Annulla: chiede al thread di fermarsi prima del prossimo gruppo."""
-        if self.busy == "exec":
+        """Pulsante Interrompi: ferma anteprima o esecuzione prima del prossimo file/gruppo."""
+        if self.busy in ("plan", "exec"):
             self.cancel_event.set()
             self.status_var.set("Interruzione in corso…")
             self.cancel_btn.state(["disabled"])
@@ -279,11 +375,15 @@ class App:
             self._fill_tree()
             notes = " ".join(self.plan.notes)
             self.status_var.set(summary_text(self.plan.summary()) + (f"  |  {notes}" if notes else ""))
+        elif kind == "plan_cancelled":
+            self.plan = None
+            self._fill_tree()
+            self.status_var.set("Anteprima interrotta. Nessun file è stato toccato.")
         elif kind == "exec":
             result = message[1]
             title = "Operazione interrotta" if result.cancelled else "Operazione completata"
             messagebox.showinfo(title, summary_text(result.summary)
-                                + ("\n\nI file già spostati restano al nuovo posto (vedi log)."
+                                + ("\n\nI file già spostati o eliminati restano come sono (vedi log)."
                                    if result.cancelled else ""))
             self.plan = None
             self._fill_tree()
@@ -294,7 +394,9 @@ class App:
                                 f"Ripristinati: {result.restored}\n"
                                 f"Mancanti: {len(result.skipped_missing)}\n"
                                 f"Originale occupato: {len(result.skipped_busy)}\n"
-                                f"Errori: {len(result.errors)}")
+                                f"Errori: {len(result.errors)}"
+                                + (f"\nEliminati e non ripristinabili: {result.deleted_not_restored}"
+                                   if result.deleted_not_restored else ""))
             self.plan = None
             self._fill_tree()
             self.status_var.set("Annullamento terminato.")

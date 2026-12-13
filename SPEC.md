@@ -39,14 +39,26 @@ Per ogni file si registra la fonte usata.
 
 ## Duplicati
 - Duplicato = stesso contenuto (hash, es. SHA-256), indipendentemente dal nome.
-- Gestiti nell'anteprima: colonna "duplicato", azione globale (salta / sposta in `duplicati/` / tieni entrambi) modificabile per singolo file.
+- Gestiti nell'anteprima: colonna "duplicato", azione globale (sposta in `duplicati/` (predefinita) / salta / tieni entrambi) modificabile per singolo file.
 - Il confronto avviene anche con i file già presenti nella destinazione.
+- Elimina definitivamente: disponibile anche in *Riordina*, con le stesse garanzie di *Solo duplicati* (doppia conferma, verifica byte per byte, sidecar mai eliminati, tutto nel log). Le eliminazioni vengono dopo gli spostamenti: l'originale si cerca dove si trova ora.
+- Originale in *Riordina*: mai una copia in `duplicati/`; meglio una già ordinata (`YYYY_MM`, `senza_data`); a parità, il primo per percorso.
+
+## Operazione "Solo duplicati"
+Menu **Operazione**: *Riordina* (flusso sopra) oppure *Solo duplicati*, che cerca e gestisce esclusivamente i duplicati, senza rinominare né riordinare.
+- Analizza TUTTA la cartella scelta, comprese `YYYY_MM`, `senza_data` e `duplicati`: nessun file resta fuori dal confronto. Non c'è destinazione separata.
+- Originale di ogni gruppo: prima chi sta fuori da `duplicati/`, poi la data più vecchia (stessa cascata di date del riordino), poi il nome file più corto. Link simbolici, file vuoti e hard link non sono considerati duplicati.
+- Azioni (le stesse di *Riordina*, più sposta/elimina): **sposta in `duplicati/`** (nome attuale, suffisso `_1`, `_2` se occupato; i sidecar seguono) oppure **elimina definitivamente** (senza cestino, non annullabile). Per singolo file si può cambiare con il tasto destro.
+- I sidecar (`.xmp`, `.aae`, `.mov` abbinati) non vengono mai eliminati: restano dove sono e l'anteprima lo segnala.
+- Eliminazione: anteprima con numero di file e spazio recuperato, doppia conferma; prima di ogni cancellazione si ricontrolla byte per byte che l'originale esista e sia identico; se la verifica fallisce il file resta e l'errore è nel log. Non si elimina mai l'ultima copia.
+- Tutto finisce nel log (spostamenti, file eliminati con hash e originale, saltati, errori, cartelle rimosse). Le cartelle rimaste vuote vengono rimosse, comprese quelle gestite; mai la radice.
+- Da riga di comando: `duplicates <cartella> --action move|delete [--dry-run] [--yes]` (senza `--yes`, l'eliminazione chiede di digitare `ELIMINA`).
 
 ## Flusso (GUI)
 1. Selezione cartella origine (obbligatoria) e destinazione (opzionale).
-2. Scansione ricorsiva e calcolo del piano.
+2. Scansione ricorsiva di TUTTA la cartella di origine (anche `YYYY_MM`, `senza_data`, `duplicati`) e calcolo del piano: ogni azione ricontrolla tutto; i file già al posto sono "Già a posto".
 3. **Anteprima obbligatoria**: tabella da -> a, fonte della data, duplicati, senza data. Nessuno spostamento senza conferma.
-4. Esecuzione con barra di avanzamento e pulsante **Annulla** (interrompe in corso: i file già spostati restano al nuovo posto e sono registrati nel log).
+4. Esecuzione con barra di avanzamento e pulsante **Interrompi** (attivo anche durante l'anteprima; in esecuzione i file già spostati restano al nuovo posto e sono registrati nel log).
 5. Rimozione delle cartelle rimaste vuote (ignorando `Thumbs.db`, `.DS_Store` e simili). Mai rimuovere la radice di origine né le cartelle `YYYY_MM` / `senza_data` / `duplicati`.
 6. Riepilogo finale: spostati, saltati, duplicati, senza data, errori.
 
@@ -54,6 +66,7 @@ Per ogni file si registra la fonte usata.
 - Ogni esecuzione scrive un log JSON nella destinazione (es. `.fileorganizer/log_<timestamp>.json`) con: percorso originale, nuovo percorso, fonte della data, hash, cartelle rimosse.
 - Pulsante **Annulla ultima operazione** nella GUI (come "annulla" di Windows): riporta i file ai percorsi originali, ricrea le cartelle rimosse, rimuove le cartelle di destinazione create e rimaste vuote.
 - L'annullamento non sovrascrive nulla: se il file spostato non esiste più o l'originale è occupato, viene segnalato e saltato.
+- Le eliminazioni dei duplicati non sono annullabili: un log con sole eliminazioni non offre "annulla"; se il log contiene anche spostamenti, questi tornano e l'esito avvisa che i file eliminati no.
 - Disponibile anche da riga di comando.
 
 ## Non obiettivi (v1)

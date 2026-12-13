@@ -34,7 +34,8 @@ def test_main_senza_display_gestisce_tclerror(monkeypatch, capsys):
 
 def test_anteprima_righe_colonne_tag_e_stati(tree):
     make_tree(tree, {"a/o.jpg": "S", "b/d.jpg": "S", "c/n.jpg": "N", "c/n.xmp": "x"})
-    plan = build_plan(tree, resolver=fake_resolver({"o.jpg": DAY, "d.jpg": DAY}))
+    plan = build_plan(tree, resolver=fake_resolver({"o.jpg": DAY, "d.jpg": DAY}),
+                      dup_action=DupAction.SKIP)
     rows = {r.entry.source.name: r for r in format_rows(plan)}
     assert len(COLUMNS) == 5 and all(len(r.values) == 5 for r in rows.values())
     assert rows["o.jpg"].values[1] == str(tree / "2023_04/2023_04_15.jpg")
@@ -56,3 +57,10 @@ def test_anteprima_segue_l_azione_globale_sui_duplicati(tree):
 def test_testo_riepilogo():
     text = summary_text({"spostati": 3, "saltati": 1, "duplicati": 1, "senza_data": 2, "errori": 0})
     assert text == "Spostati: 3 | Saltati: 1 | Duplicati: 1 | Senza data: 2 | Errori: 0"
+
+
+def test_icona_presente_in_tutte_le_dimensioni():
+    paths = gui.icon_paths()
+    assert [p.name for p in paths] == [f"icon_{s}.png" for s in gui.ICON_SIZES]
+    assert all(p.read_bytes()[:8] == b"\x89PNG\r\n\x1a\n" for p in paths)
+    assert (gui.ASSETS_DIR / "icon.svg").is_file()

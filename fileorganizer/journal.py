@@ -53,6 +53,7 @@ def new_log_data(source: Path, dest: Path, started: datetime, options: dict) -> 
         "dest_root": str(dest),
         "options": options,
         "moves": [],
+        "deleted": [],
         "created_dirs": [],
         "removed_dirs": [],
         "removed_junk": [],
@@ -89,10 +90,19 @@ def list_logs(dest: Path) -> List[Path]:
 
 
 def is_undoable(data: dict) -> bool:
-    """True se il log ha qualcosa da annullare e non è già stato annullato."""
+    """True se il log ha qualcosa da annullare e non è già stato annullato.
+
+    Un log con sole eliminazioni (nessuno spostamento) non è annullabile: i file
+    eliminati non tornano, quindi non ha senso offrire "annulla" (ricreerebbe solo
+    cartelle vuote).
+    """
     if data.get("undone"):
         return False
-    return bool(data.get("moves") or data.get("removed_dirs") or data.get("created_dirs"))
+    if data.get("moves"):
+        return True
+    if data.get("deleted"):
+        return False
+    return bool(data.get("removed_dirs") or data.get("created_dirs"))
 
 
 def last_log(dest: Path) -> Optional[Path]:

@@ -8,12 +8,12 @@ Ordina foto/video in `<dest>/YYYY_MM/YYYY_MM_DD.ext` dalla data di scatto. Spec:
 
 ## Struttura
 - `main.py`: vecchio script per estensione. NON modificare né rimuovere.
-- `fileorganizer/`: `formats`, `models`, `scanner`, `fsutil`, `dates`, `hashing`, `planner`, `executor`, `journal`, `undo`, `viewmodel`, `cli`, `gui`, `__main__`.
+- `fileorganizer/`: `formats`, `models`, `scanner`, `fsutil`, `dates`, `hashing`, `planner`, `dedupe`, `executor`, `journal`, `undo`, `viewmodel`, `cli`, `gui`, `__main__`.
 - `tests/`: pytest (nucleo, CLI, viewmodel/import GUI).
 
 ## Comandi
 - Test: `.venv/bin/pytest -q`
-- GUI: `.venv/bin/python -m fileorganizer`; CLI: `... -m fileorganizer organize|undo ...`
+- GUI: `.venv/bin/python -m fileorganizer`; CLI: `... -m fileorganizer organize|duplicates|undo ...`
 
 ## Dati chiave
 - Piano: `Plan` / `PlanEntry` (gruppo = principale + sidecar, `group_id`). `finalize(plan)` assegna i target ed è rieseguibile.
@@ -22,7 +22,12 @@ Ordina foto/video in `<dest>/YYYY_MM/YYYY_MM_DD.ext` dalla data di scatto. Spec:
 
 ## Decisioni
 - `exifread` (non Pillow): puro Python, legge RAW/TIFF; HEIC non garantito (ripiega su nome/mtime).
-- Duplicati: default `skip`; hash SHA-256 di tutti i file principali.
+- Duplicati: default `move` (in `duplicati/`); hash SHA-256 dei file principali.
+- Modalità "solo duplicati" (`dedupe.py`, `Plan.mode`): analizza tutto l'albero, originale = fuori da `duplicati/` > data più vecchia > nome più corto; azioni sposta/elimina; l'eliminazione ricontrolla byte per byte (`executor._delete_verified`) e non è annullabile.
+- Ogni operazione (riordino e solo duplicati) scansiona TUTTO l'albero (`scan(..., include_managed=True)`); i file già al posto sono `IN_PLACE`. Originale in riordino: `planner._keeper_key` (non in `duplicati/`, meglio già ordinato, poi percorso).
+- "Elimina" duplicati disponibile in entrambe le operazioni; in riordino viene dopo gli spostamenti e l'originale si cerca col nuovo percorso (`moved_to`).
+- Icona: `fileorganizer/assets/` (SVG + PNG); lanciatore: `packaging/install-launcher.sh`.
+- Collisioni di nome confrontate con `casefold()` (exFAT/FAT/NTFS non distinguono maiuscole).
 - Anni validi 1971-2100.
 - Dettaglio e date: `docs/wiki/roadmap.md`.
 

@@ -50,17 +50,30 @@ def test_collisione_stesso_giorno_aggiunge_ora_poi_contatore(tree):
     }
 
 
+def test_collisione_che_differisce_solo_per_maiuscole_estensione(tree):
+    """Regressione: su exFAT `.JPG` e `.jpg` sono lo stesso file (84 errori nel log reale)."""
+    make_tree(tree, {"a/x.JPG": "1", "b/y.jpg": "2"})
+    when = D(2014, 8, 31, 10, 0, 0)
+    plan = build_plan(tree, resolver=fake_resolver({"x.JPG": when, "y.jpg": when}))
+    assert targets(plan, tree) == {"a/x.JPG": "2014_08/2014_08_31.JPG",
+                                   "b/y.jpg": "2014_08/2014_08_31_100000.jpg"}
+
+
 def test_nome_gia_presente_su_disco_conta_come_collisione(tree):
     make_tree(tree, {"2023_04/2023_04_15.jpg": "esistente", "nuovo/n.jpg": "diverso"})
-    plan = build_plan(tree, resolver=fake_resolver({"n.jpg": D(2023, 4, 15, 7, 8, 9)}))
-    assert targets(plan, tree) == {"nuovo/n.jpg": "2023_04/2023_04_15_070809.jpg"}
+    res = fake_resolver({"n.jpg": D(2023, 4, 15, 7, 8, 9),
+                         "2023_04_15.jpg": D(2023, 4, 15, 6, 0, 0)})
+    plan = build_plan(tree, resolver=res)
+    assert targets(plan, tree) == {"nuovo/n.jpg": "2023_04/2023_04_15_070809.jpg",
+                                   "2023_04/2023_04_15.jpg": "2023_04/2023_04_15.jpg"}
 
 
 def test_senza_data_in_cartella_dedicata_con_suffisso_numerico(tree):
     make_tree(tree, {"a/x.jpg": "1", "b/x.jpg": "2", "senza_data/x.jpg": "gia"})
     plan = build_plan(tree, resolver=fake_resolver({}))
     got = targets(plan, tree)
-    assert got == {"a/x.jpg": "senza_data/x_1.jpg", "b/x.jpg": "senza_data/x_2.jpg"}
+    assert got == {"a/x.jpg": "senza_data/x_1.jpg", "b/x.jpg": "senza_data/x_2.jpg",
+                   "senza_data/x.jpg": "senza_data/x.jpg"}
     assert all(e.date_source is DateSource.NONE and e.no_date for e in plan.entries)
 
 
@@ -105,9 +118,31 @@ def test_costruire_il_piano_non_modifica_nulla(tree):
     assert snapshot(tree) == before
 
 
-def test_seconda_esecuzione_e_idempotente_file_gia_ordinati_non_rientrano(tree):
+def test_seconda_esecuzione_e_idempotente_ricontrolla_tutto_ma_non_muove_nulla(tree):
+    """Ogni operazione ricontrolla TUTTO l'albero; i file già al posto restano "già a posto"."""
     make_tree(tree, {"2023_04/2023_04_15.jpg": "1", "senza_data/x.jpg": "2"})
-    assert build_plan(tree, resolver=fake_resolver({})).entries == []
+    plan = build_plan(tree, resolver=fake_resolver({"2023_04_15.jpg": D(2023, 4, 15, 9, 0, 0)}))
+    assert len(plan.entries) == 2 and plan.to_move() == []
+    assert all(e.status is EntryStatus.IN_PLACE for e in plan.entries)
+
+
+def test_file_ordinato_nella_cartella_sbagliata_viene_ricontrollato_e_spostato(tree):
+    make_tree(tree, {"2014_08/2014_08_31.jpg": "1", "senza_data/foto_con_data.jpg": "2"})
+    res = fake_resolver({"2014_08_31.jpg": D(2015, 3, 2, 8, 0, 0),
+                         "foto_con_data.jpg": D(2016, 1, 5, 8, 0, 0)})
+    assert targets(build_plan(tree, resolver=res), tree) == {
+        "2014_08/2014_08_31.jpg": "2015_03/2015_03_02.jpg",
+        "senza_data/foto_con_data.jpg": "2016_01/2016_01_05.jpg"}
+
+
+def test_seconda_esecuzione_dopo_il_riordino_non_sposta_nulla(tree):
+    from fileorganizer.executor import execute
+    make_tree(tree, {"a/x.jpg": "1", "b/y.jpg": "2", "c/z.jpg": "3"})
+    res = fake_resolver({"x.jpg": D(2023, 4, 15, 9, 0, 0), "y.jpg": D(2023, 4, 15, 10, 0, 0)})
+    execute(build_plan(tree, resolver=res))
+    again = build_plan(tree, resolver=fake_resolver({
+        "2023_04_15.jpg": D(2023, 4, 15, 9, 0, 0), "2023_04_15_100000.jpg": D(2023, 4, 15, 10, 0, 0)}))
+    assert again.to_move() == []
 
 
 def test_file_gia_al_suo_posto_e_segnato_in_place(tree, tmp_path):

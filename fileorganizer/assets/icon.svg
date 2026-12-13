@@ -1,0 +1,42 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256" role="img" aria-labelledby="t d">
+  <title id="t">FileOrganizer</title>
+  <desc id="d">Cartella blu con una foto (sole e montagne) e un'etichetta con la data</desc>
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#3b82f6"/>
+      <stop offset="1" stop-color="#1e3a8a"/>
+    </linearGradient>
+    <linearGradient id="folderBack" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#60a5fa"/>
+      <stop offset="1" stop-color="#2563eb"/>
+    </linearGradient>
+    <linearGradient id="folderFront" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#93c5fd"/>
+      <stop offset="1" stop-color="#3b82f6"/>
+    </linearGradient>
+    <linearGradient id="sky" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#bae6fd"/>
+      <stop offset="1" stop-color="#fef3c7"/>
+    </linearGradient>
+  </defs>
+  <!-- sfondo -->
+  <rect x="8" y="8" width="240" height="240" rx="52" fill="url(#bg)"/>
+  <!-- retro della cartella con linguetta -->
+  <path d="M40 92 a12 12 0 0 1 12-12 h54 l16 18 h82 a12 12 0 0 1 12 12 v88 a12 12 0 0 1-12 12 H52 a12 12 0 0 1-12-12 z" fill="url(#folderBack)"/>
+  <!-- foto che esce dalla cartella -->
+  <g transform="rotate(-6 128 120)">
+    <rect x="72" y="62" width="112" height="84" rx="8" fill="#ffffff"/>
+    <rect x="78" y="68" width="100" height="72" rx="4" fill="url(#sky)"/>
+    <circle cx="156" cy="88" r="9" fill="#f59e0b"/>
+    <path d="M78 140 l30-38 l20 24 l14-16 l36 30 v0 H78 z" fill="#16a34a"/>
+    <path d="M108 102 l12 15 l-12 0 l-6 -8 z" fill="#ffffff" opacity=".55"/>
+  </g>
+  <!-- fronte della cartella -->
+  <path d="M40 124 a12 12 0 0 1 12-12 h152 a12 12 0 0 1 12 12 v68 a12 12 0 0 1-12 12 H52 a12 12 0 0 1-12-12 z" fill="url(#folderFront)"/>
+  <!-- etichetta data AAAA_MM -->
+  <rect x="62" y="146" width="84" height="32" rx="8" fill="#ffffff" opacity=".95"/>
+  <text x="104" y="168" text-anchor="middle" font-family="DejaVu Sans Mono, monospace" font-size="17" font-weight="700" fill="#1e3a8a">2023_04</text>
+  <!-- spunta -->
+  <circle cx="190" cy="162" r="16" fill="#22c55e"/>
+  <path d="M182 162 l6 6 l11-12" fill="none" stroke="#ffffff" stroke-width="5" stroke-linecap="round" stroke-linejoin="round"/>
+</svg>

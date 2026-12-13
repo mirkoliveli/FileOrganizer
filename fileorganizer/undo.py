@@ -4,7 +4,7 @@ Passi: 1) ricrea le cartelle rimosse; 2) riporta ogni file al percorso originale
 ordine inverso; 3) rimuove le cartelle di destinazione create e rimaste vuote;
 4) marca il log come annullato. Non sovrascrive mai nulla: file mancanti od originali
 occupati vengono segnalati e saltati. I file spazzatura eliminati dalla pulizia
-(`removed_junk`) non sono ripristinabili.
+(`removed_junk`) e i duplicati eliminati (`deleted`) non sono ripristinabili.
 """
 
 import os
@@ -70,7 +70,9 @@ def undo(log_path, progress_cb: Optional[ProgressFn] = None) -> UndoResult:
         if remove_if_empty(Path(directory), junk):
             result.removed_dirs.append(directory)
 
+    result.deleted_not_restored = len(data.get("deleted", []))
     data["undo_report"] = {
+        "deleted_not_restored": result.deleted_not_restored,
         "restored": result.restored,
         "skipped_missing": result.skipped_missing,
         "skipped_busy": result.skipped_busy,

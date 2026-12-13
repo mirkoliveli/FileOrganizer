@@ -23,9 +23,10 @@ class DateSource(str, Enum):
 class DupAction(str, Enum):
     """Azione da applicare a un file duplicato (stesso contenuto di un altro)."""
 
-    SKIP = "skip"    # lascia il file dove sta
-    MOVE = "move"    # sposta in <destinazione>/duplicati/
-    KEEP = "keep"    # tieni entrambi: trattato come file normale
+    SKIP = "skip"      # lascia il file dove sta
+    MOVE = "move"      # sposta in <destinazione>/duplicati/
+    KEEP = "keep"      # tieni entrambi: trattato come file normale
+    DELETE = "delete"  # elimina definitivamente (non annullabile)
 
 
 class EntryStatus(str, Enum):
@@ -34,7 +35,12 @@ class EntryStatus(str, Enum):
     MOVE = "move"                  # sarà spostata a `target`
     SKIP_DUPLICATE = "skip_dup"    # duplicato lasciato dov'è
     IN_PLACE = "in_place"          # già nel percorso di destinazione
+    DELETE = "delete"              # sarà eliminata definitivamente
+    KEPT = "kept"                  # sidecar di un file eliminato: resta dov'è (mai cancellato)
 
+
+MODE_ORGANIZE = "organize"      # riordina in cartelle ANNO_MESE
+MODE_DUPLICATES = "duplicates"  # cerca e gestisce solo i duplicati
 
 ROLE_MAIN = "main"
 ROLE_SIDECAR = "sidecar"
@@ -50,6 +56,7 @@ class PlanEntry:
         group_id: identifica il gruppo principale + sidecar che si muove insieme.
         date / date_source: data determinata e relativa fonte (None = senza data).
         hash: SHA-256 esadecimale (solo file principali).
+        size: dimensione in byte (solo modalità "solo duplicati", file principali).
         is_duplicate / duplicate_of: duplicato per contenuto e file di cui è copia.
         dup_action: azione specifica per questo file (None = usa quella globale).
         target: percorso di arrivo (None se il file non viene spostato).
@@ -62,6 +69,7 @@ class PlanEntry:
     date: Optional[datetime]
     date_source: DateSource
     hash: Optional[str] = None
+    size: int = 0
     is_duplicate: bool = False
     duplicate_of: Optional[Path] = None
     dup_action: Optional[DupAction] = None
@@ -83,13 +91,16 @@ class Plan:
         dup_action: azione globale sui duplicati.
         entries: voci in ordine deterministico.
         notes: avvisi per l'utente (es. ffprobe mancante).
+        mode: `organize` (riordino) o `duplicates` (solo duplicati: le voci sono
+            soltanto le copie da gestire; gli originali non compaiono nel piano).
     """
 
     source_root: Path
     dest_root: Path
-    dup_action: DupAction = DupAction.SKIP
+    dup_action: DupAction = DupAction.MOVE
     entries: List[PlanEntry] = field(default_factory=list)
     notes: List[str] = field(default_factory=list)
+    mode: str = MODE_ORGANIZE
 
     def groups(self) -> List[List[PlanEntry]]:
         """Raggruppa le voci per `group_id` mantenendo l'ordine del piano."""
@@ -102,12 +113,27 @@ class Plan:
         """Voci che l'esecuzione sposterà davvero."""
         return [e for e in self.entries if e.status is EntryStatus.MOVE and e.target]
 
+    def to_delete(self) -> List[PlanEntry]:
+        """Voci che l'esecuzione eliminerà davvero (azione "elimina" sui duplicati)."""
+        return [e for e in self.entries if e.status is EntryStatus.DELETE]
+
+    def has_work(self) -> bool:
+        """True se l'esecuzione sposterebbe o eliminerebbe almeno un file."""
+        return bool(self.to_move() or self.to_delete())
+
     def summary(self) -> Dict[str, int]:
-        """Conteggi per il riepilogo: spostati, saltati, duplicati, senza data."""
+        """Conteggi per il riepilogo: spostati, eliminati, saltati, duplicati, senza data.
+
+        `spazio` = byte recuperati dalle eliminazioni previste.
+        """
         mains = [e for e in self.entries if e.role == ROLE_MAIN]
+        doomed = self.to_delete()
         return {
             "spostati": len(self.to_move()),
-            "saltati": sum(1 for e in self.entries if e.status is not EntryStatus.MOVE),
+            "eliminati": len(doomed),
+            "spazio": sum(e.size for e in doomed),
+            "saltati": sum(1 for e in self.entries
+                           if e.status not in (EntryStatus.MOVE, EntryStatus.DELETE)),
             "duplicati": sum(1 for e in mains if e.is_duplicate),
             "senza_data": sum(1 for e in mains if e.no_date),
             "errori": 0,
@@ -120,6 +146,8 @@ class ExecResult:
 
     Attributi:
         moved: numero di file spostati (in dry-run: quelli che verrebbero spostati).
+        deleted: file eliminati (in dry-run: quelli che verrebbero eliminati).
+        freed_bytes: byte liberati dalle eliminazioni.
         skipped: voci non spostate (duplicati saltati, già a posto, in conflitto).
         errors: lista di dizionari {path, message}.
         cancelled: True se interrotta dall'utente.
@@ -130,6 +158,8 @@ class ExecResult:
     """
 
     moved: int = 0
+    deleted: int = 0
+    freed_bytes: int = 0
     skipped: List[dict] = field(default_factory=list)
     errors: List[dict] = field(default_factory=list)
     cancelled: bool = False
@@ -150,8 +180,10 @@ class UndoResult:
         errors: errori di I/O ({path, message}).
         removed_dirs: cartelle di destinazione vuote rimosse.
         recreated_dirs: cartelle originali ricreate.
+        deleted_not_restored: file eliminati definitivamente dall'operazione: non tornano.
     """
 
+    deleted_not_restored: int = 0
     restored: int = 0
     skipped_missing: List[str] = field(default_factory=list)
     skipped_busy: List[str] = field(default_factory=list)

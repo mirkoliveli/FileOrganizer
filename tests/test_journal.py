@@ -11,7 +11,7 @@ STARTED = datetime(2024, 1, 2, 3, 4, 5, 999)
 def test_schema_iniziale_del_log(tmp_path):
     data = journal.new_log_data(tmp_path / "src", tmp_path / "dst", STARTED, {"duplicates": "skip"})
     assert set(data) == {"version", "run_id", "started_at", "finished_at", "status", "source_root",
-                         "dest_root", "options", "moves", "created_dirs", "removed_dirs",
+                         "dest_root", "options", "moves", "deleted", "created_dirs", "removed_dirs",
                          "removed_junk", "skipped", "errors", "undone"}
     assert data["version"] == 1 and data["run_id"] == "20240102_030405"
     assert data["started_at"] == "2024-01-02T03:04:05" and data["status"] == "running"

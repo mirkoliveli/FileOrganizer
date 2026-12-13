@@ -86,3 +86,79 @@ def test_secondo_undo_dello_stesso_log_e_rifiutato(tree, monkeypatch):
 def test_nessun_file_da_spostare(tree, monkeypatch):
     code, out, err = call(["organize", str(tree), "--yes"], monkeypatch)
     assert code == 0 and "Niente da spostare" in out
+
+
+# ---- sottocomando `duplicates` --------------------------------------------------
+def patch_dedupe(monkeypatch):
+    """Il resolver reale usa l'mtime: qui l'originale è `a/o.jpg` (data vecchia garantita)."""
+    from fileorganizer import dedupe
+    original = dedupe.build_dedupe_plan
+
+    def build(source, action, **kw):
+        return original(source, action, resolver=fake_resolver({"o.jpg": datetime(2020, 1, 1)}), **kw)
+    monkeypatch.setattr(cli, "build_dedupe_plan", build)
+
+
+def test_organize_senza_opzione_sposta_i_duplicati_in_duplicati(tree, monkeypatch):
+    make_tree(tree, {"x/a.jpg": "1", "y/b.jpg": "1"})
+    patch_dates(monkeypatch, {"a.jpg": DAY["a.jpg"], "b.jpg": DAY["a.jpg"]})
+    code, out, err = call(["organize", str(tree), "--yes"], monkeypatch)
+    assert code == 0 and (tree / "duplicati/b.jpg").exists()
+
+
+def test_duplicates_dry_run_non_tocca_nulla(tree, monkeypatch):
+    make_tree(tree, {"a/o.jpg": "S", "b/d.jpg": "S"})
+    patch_dedupe(monkeypatch)
+    before = snapshot(tree, ignore=())
+    code, out, err = call(["duplicates", str(tree), "--action", "delete", "--dry-run"], monkeypatch)
+    assert code == 0 and "Dry-run" in out and "Eliminati: 1" in out
+    assert snapshot(tree, ignore=()) == before
+
+
+def test_duplicates_delete_richiede_la_parola_di_conferma(tree, monkeypatch):
+    make_tree(tree, {"a/o.jpg": "S", "b/d.jpg": "S"})
+    patch_dedupe(monkeypatch)
+    code, out, err = call(["duplicates", str(tree), "--action", "delete"], monkeypatch, answer="s")
+    assert code == 0 and "annullata" in out and (tree / "b/d.jpg").exists()      # "s" non basta
+    code, out, err = call(["duplicates", str(tree), "--action", "delete"], monkeypatch,
+                          answer="ELIMINA")
+    assert code == 0 and not (tree / "b/d.jpg").exists() and (tree / "a/o.jpg").exists()
+    assert "Eliminati: 1" in out and "Log:" in out
+
+
+def test_duplicates_delete_con_yes_non_chiede_nulla(tree, monkeypatch):
+    make_tree(tree, {"a/o.jpg": "S", "b/d.jpg": "S"})
+    patch_dedupe(monkeypatch)
+
+    def no_input(_prompt):
+        raise AssertionError("non doveva chiedere conferma")
+    out, err = io.StringIO(), io.StringIO()
+    code = cli.main(["duplicates", str(tree), "--action", "delete", "--yes"],
+                    out=out, err=err, input_fn=no_input)
+    assert code == 0 and not (tree / "b/d.jpg").exists()
+
+
+def test_duplicates_di_default_sposta_e_undo_ripristina(tree, monkeypatch):
+    make_tree(tree, {"a/o.jpg": "S", "b/d.jpg": "S"})
+    before = snapshot(tree)
+    patch_dedupe(monkeypatch)
+    code, out, err = call(["duplicates", str(tree)], monkeypatch)
+    assert code == 0 and (tree / "duplicati/d.jpg").exists()
+    code, out, err = call(["undo", "--dest", str(tree)], monkeypatch)
+    assert code == 0 and snapshot(tree) == before
+
+
+def test_duplicates_cartella_inesistente(tree, monkeypatch):
+    code, out, err = call(["duplicates", str(tree / "nope")], monkeypatch)
+    assert code == 2 and "non trovata" in err
+
+
+def test_organize_con_delete_chiede_la_parola_di_conferma(tree, monkeypatch):
+    make_tree(tree, {"x/a.jpg": "1", "y/b.jpg": "1"})
+    patch_dates(monkeypatch, {"a.jpg": DAY["a.jpg"], "b.jpg": DAY["a.jpg"]})
+    code, out, err = call(["organize", str(tree), "--duplicates", "delete"], monkeypatch, answer="s")
+    assert code == 0 and "annullata" in out and (tree / "y/b.jpg").exists()      # "s" non basta
+    code, out, err = call(["organize", str(tree), "--duplicates", "delete"], monkeypatch,
+                          answer="ELIMINA")
+    assert code == 0 and "Eliminati: 1" in out
+    assert not (tree / "y/b.jpg").exists() and (tree / "2023_04/2023_04_15.jpg").exists()

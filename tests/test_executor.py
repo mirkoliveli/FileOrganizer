@@ -5,6 +5,7 @@ from datetime import datetime
 
 from fileorganizer import journal
 from fileorganizer.executor import execute
+from fileorganizer.models import DupAction
 from fileorganizer.planner import build_plan
 
 from .conftest import fake_resolver, make_tree, snapshot
@@ -131,7 +132,8 @@ def test_dry_run_non_tocca_nulla_nemmeno_log_o_cartelle(tree):
 
 def test_duplicati_saltati_compaiono_nel_log_e_nel_riepilogo(tree):
     make_tree(tree, {"a/o.jpg": "S", "b/d.jpg": "S"})
-    plan = build_plan(tree, resolver=fake_resolver({"o.jpg": DAY, "d.jpg": DAY}))
+    plan = build_plan(tree, resolver=fake_resolver({"o.jpg": DAY, "d.jpg": DAY}),
+                      dup_action=DupAction.SKIP)
     result = execute(plan)
     assert (tree / "b/d.jpg").exists()
     log = journal.read_log(result.log_path)

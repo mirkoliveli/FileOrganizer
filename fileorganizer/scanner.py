@@ -1,8 +1,9 @@
-"""Scansione ricorsiva delle cartelle: trova media e sidecar da organizzare.
+"""Scansione ricorsiva delle cartelle: trova media e sidecar.
 
-Salta le cartelle gestite dall'app (`.fileorganizer`, e nella destinazione `duplicati`,
-`senza_data` e `YYYY_MM`), così una seconda esecuzione sullo stesso albero non
-riprocessa i file già ordinati.
+`scan` di default salta `.fileorganizer` e le cartelle gestite della destinazione
+(`duplicati`, `senza_data`, `YYYY_MM`); con `include_managed=True` le analizza tutte.
+Riordino e "solo duplicati" usano `include_managed=True`: ogni operazione ricontrolla
+l'intero albero, anche i file già ordinati.
 """
 
 import os
@@ -38,10 +39,21 @@ def is_managed_dir(dest_root: Path, path: Path) -> bool:
     )
 
 
-def scan(source: Path, dest: Optional[Path] = None) -> ScanResult:
+def is_organized_path(dest_root: Path, path: Path) -> bool:
+    """True se `path` sta dentro `YYYY_MM/` o `senza_data/` direttamente sotto `dest_root`."""
+    try:
+        parts = Path(path).relative_to(dest_root).parts
+    except ValueError:
+        return False
+    return len(parts) > 1 and (parts[0] == NO_DATE_DIR_NAME or bool(MONTH_DIR_RE.match(parts[0])))
+
+
+def scan(source: Path, dest: Optional[Path] = None, include_managed: bool = False) -> ScanResult:
     """Cammina ricorsivamente in `source` e restituisce media e sidecar.
 
-    Salta `.fileorganizer` ovunque e le cartelle gestite figlie di `dest`.
+    Salta `.fileorganizer` ovunque e, se `include_managed` è False, le cartelle gestite
+    figlie di `dest`. Con `include_managed=True` (modalità "solo duplicati") entra anche
+    in `YYYY_MM`, `senza_data` e `duplicati`: nessun file va perso di vista.
     Non segue i link simbolici a cartelle. L'ordine è deterministico.
     """
     source = Path(source)
@@ -52,7 +64,7 @@ def scan(source: Path, dest: Optional[Path] = None) -> ScanResult:
         # Potatura in-place di os.walk: niente log, niente cartelle gestite della destinazione.
         dirnames[:] = sorted(
             d for d in dirnames
-            if d != LOG_DIR_NAME and not is_managed_dir(dest, current / d)
+            if d != LOG_DIR_NAME and (include_managed or not is_managed_dir(dest, current / d))
         )
         for name in sorted(filenames):
             path = current / name

@@ -1,4 +1,4 @@
-"""Interfaccia a riga di comando: `organize` (con anteprima/dry-run) e `undo`.
+"""Interfaccia a riga di comando: `organize`, `duplicates` (con anteprima/dry-run) e `undo`.
 
 Codici di uscita: 0 successo, 1 errori durante l'operazione, 2 uso errato.
 Tutte le dipendenze di I/O (stdout, input) sono iniettabili per i test.
@@ -10,17 +10,21 @@ from pathlib import Path
 from typing import List, Optional
 
 from . import journal
+from .dedupe import build_dedupe_plan
 from .executor import execute
 from .models import DupAction
 from .planner import build_plan, resolve_dest
 from .undo import AlreadyUndoneError, undo
 from .viewmodel import COLUMNS, format_rows, summary_text
 
-DUP_CHOICES = {"skip": DupAction.SKIP, "move": DupAction.MOVE, "keep": DupAction.KEEP}
+DUP_CHOICES = {"skip": DupAction.SKIP, "move": DupAction.MOVE, "keep": DupAction.KEEP,
+               "delete": DupAction.DELETE}
+DEDUPE_CHOICES = {"move": DupAction.MOVE, "delete": DupAction.DELETE}
+DELETE_CONFIRM_WORD = "ELIMINA"
 
 
 def build_parser() -> argparse.ArgumentParser:
-    """Costruisce il parser con i sottocomandi `organize` e `undo`."""
+    """Costruisce il parser con i sottocomandi `organize`, `duplicates` e `undo`."""
     parser = argparse.ArgumentParser(prog="fileorganizer",
                                      description="Ordina foto e video in cartelle ANNO_MESE.")
     sub = parser.add_subparsers(dest="command", required=True)
@@ -28,9 +32,17 @@ def build_parser() -> argparse.ArgumentParser:
     org.add_argument("source", help="cartella di origine")
     org.add_argument("--dest", help="cartella di destinazione (default: l'origine)")
     org.add_argument("--dry-run", action="store_true", help="mostra l'anteprima senza spostare nulla")
-    org.add_argument("--duplicates", choices=sorted(DUP_CHOICES), default="skip",
-                     help="azione sui duplicati (default: skip)")
+    org.add_argument("--duplicates", choices=sorted(DUP_CHOICES), default="move",
+                     help="azione sui duplicati (default: move = sposta in duplicati/; "
+                          "delete = elimina definitivamente)")
     org.add_argument("--yes", action="store_true", help="non chiedere conferma")
+    dup = sub.add_parser("duplicates",
+                         help="cerca e gestisce solo i duplicati (analizza tutta la cartella)")
+    dup.add_argument("source", help="cartella da analizzare (anche le sottocartelle gestite)")
+    dup.add_argument("--action", choices=sorted(DEDUPE_CHOICES), default="move",
+                     help="move = sposta in duplicati/ (default); delete = elimina definitivamente")
+    dup.add_argument("--dry-run", action="store_true", help="mostra l'anteprima senza toccare nulla")
+    dup.add_argument("--yes", action="store_true", help="non chiedere conferma")
     und = sub.add_parser("undo", help="annulla l'ultima operazione")
     group = und.add_mutually_exclusive_group(required=True)
     group.add_argument("--dest", help="destinazione di cui annullare l'ultima operazione")
@@ -45,6 +57,16 @@ def _print_preview(plan, out) -> None:
         print(" | ".join(row.values), file=out)
     for note in plan.notes:
         print(f"Avviso: {note}", file=out)
+
+
+def _confirm(action: DupAction, out, input_fn) -> bool:
+    """Chiede conferma. Con l'eliminazione dei duplicati serve digitare `ELIMINA`."""
+    if action is DupAction.DELETE:
+        print("ATTENZIONE: l'eliminazione dei duplicati è definitiva e non si può annullare.",
+              file=out)
+        return input_fn(f"Digitare {DELETE_CONFIRM_WORD} per confermare: ").strip() == DELETE_CONFIRM_WORD
+    return input_fn("Procedere con lo spostamento? [s/N] ").strip().lower() in (
+        "s", "si", "sì", "y", "yes")
 
 
 def _organize(args, out, err, input_fn) -> int:
@@ -62,10 +84,39 @@ def _organize(args, out, err, input_fn) -> int:
     if args.dry_run:
         print("Dry-run: nessun file è stato spostato.", file=out)
         return 0
-    if not plan.to_move():
+    if not plan.has_work():
         print("Niente da spostare.", file=out)
         return 0
-    if not args.yes and input_fn("Procedere con lo spostamento? [s/N] ").strip().lower() not in ("s", "si", "sì", "y", "yes"):
+    if not args.yes and not _confirm(action, out, input_fn):
+        print("Operazione annullata dall'utente.", file=out)
+        return 0
+    result = execute(plan)
+    print(summary_text(result.summary), file=out)
+    if result.log_path:
+        print(f"Log: {result.log_path}", file=out)
+    for error in result.errors:
+        print(f"Errore: {error['path']}: {error['message']}", file=err)
+    return 1 if result.errors else 0
+
+
+def _duplicates(args, out, err, input_fn) -> int:
+    """Sottocomando `duplicates`: cerca le copie, anteprima, conferma, sposta o elimina."""
+    source = Path(args.source).expanduser()
+    if not source.is_dir():
+        print(f"Errore: cartella non trovata: {source}", file=err)
+        return 2
+    action = DEDUPE_CHOICES[args.action]
+    plan = build_dedupe_plan(source, action)
+    print(f"Azione sui duplicati: {args.action}", file=out)
+    _print_preview(plan, out)
+    print(summary_text(plan.summary()), file=out)
+    if args.dry_run:
+        print("Dry-run: nessun file è stato toccato.", file=out)
+        return 0
+    if not plan.has_work():
+        print("Niente da fare.", file=out)
+        return 0
+    if not args.yes and not _confirm(action, out, input_fn):
         print("Operazione annullata dall'utente.", file=out)
         return 0
     result = execute(plan)
@@ -96,6 +147,9 @@ def _undo(args, out, err) -> int:
         return 2
     print(f"Ripristinati: {result.restored} | Mancanti: {len(result.skipped_missing)} | "
           f"Occupati: {len(result.skipped_busy)} | Errori: {len(result.errors)}", file=out)
+    if result.deleted_not_restored:
+        print(f"Attenzione: {result.deleted_not_restored} file eliminati non sono "
+              f"ripristinabili.", file=err)
     for path in result.skipped_missing:
         print(f"Saltato (file mancante): {path}", file=err)
     for path in result.skipped_busy:
@@ -114,4 +168,6 @@ def main(argv: Optional[List[str]] = None, out=None, err=None, input_fn=input) -
         return int(exc.code or 0)
     if args.command == "organize":
         return _organize(args, out, err, input_fn)
+    if args.command == "duplicates":
+        return _duplicates(args, out, err, input_fn)
     return _undo(args, out, err)
