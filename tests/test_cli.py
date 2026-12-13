@@ -1,6 +1,8 @@
 """Test della CLI chiamando `cli.main` su alberi temporanei."""
 
 import io
+
+import pytest
 from datetime import datetime
 
 from fileorganizer import cli
@@ -34,7 +36,9 @@ def test_dry_run_stampa_anteprima_e_non_sposta_nulla(tree, monkeypatch):
     patch_dates(monkeypatch, DAY)
     before = snapshot(tree, ignore=())
     code, out, err = call(["organize", str(tree), "--dry-run"], monkeypatch)
-    assert code == 0 and "2023_04/2023_04_15.jpg" in out and "Dry-run" in out
+    assert code == 0 and "Dry-run" in out
+    assert f"{tree / 'x'} | a.jpg | {tree / '2023_04'} | 2023_04_15.jpg" in out   # 4 colonne separate
+    assert out.splitlines()[1].startswith("Percorso originale | Filename originale |")
     assert snapshot(tree, ignore=()) == before and not (tree / ".fileorganizer").exists()
 
 
@@ -162,3 +166,65 @@ def test_organize_con_delete_chiede_la_parola_di_conferma(tree, monkeypatch):
                           answer="ELIMINA")
     assert code == 0 and "Eliminati: 1" in out
     assert not (tree / "y/b.jpg").exists() and (tree / "2023_04/2023_04_15.jpg").exists()
+class TtyStringIO(io.StringIO):
+    """StringIO che finge di essere un terminale."""
+    def isatty(self):
+        return True
+
+
+def run_cli(argv, err):
+    out = io.StringIO()
+    code = cli.main(argv, out=out, err=err, input_fn=lambda prompt: "s")
+    return code, out.getvalue()
+
+
+def test_avanzamento_su_stderr_solo_se_terminale(tree, monkeypatch):
+    make_tree(tree, {"a/x.jpg": "SAME", "b/y.jpg": "SAME"})
+    patch_dates(monkeypatch, DAY)
+    tty, plain = TtyStringIO(), io.StringIO()
+    code_tty, out_tty = run_cli(["organize", str(tree), "--dry-run"], tty)
+    code_plain, out_plain = run_cli(["organize", str(tree), "--dry-run"], plain)
+    assert plain.getvalue() == ""                                  # silenzio con stderr non tty
+    assert "Scansione 1/4" in tty.getvalue() and "Hash 3/4" in tty.getvalue()
+    assert "Confronto 4/4" in tty.getvalue()
+    assert (code_tty, out_tty) == (code_plain, out_plain)          # stdout e codice identici
+
+
+def test_avanzamento_su_terminale_per_duplicati_ed_esecuzione(tree):
+    make_tree(tree, {"a/o.jpg": "SAME", "b/d.jpg": "SAME"})
+    tty = TtyStringIO()
+    code, out = run_cli(["duplicates", str(tree), "--yes"], tty)
+    assert code == 0
+    assert "Scansione 1/3" in tty.getvalue() and "Spostamento 1/1" in tty.getvalue()
+
+
+def test_tty_progress_limita_la_frequenza():
+    from fileorganizer.progress import ProgressEvent
+    clock = [0.0]
+    err = TtyStringIO()
+    progress = cli.TtyProgress(err, interval=0.5, clock=lambda: clock[0])
+    for i in range(1, 100):                       # 99 eventi nello stesso istante
+        progress(ProgressEvent("Date", 2, 4, i, 1000))
+    assert err.getvalue().count("\r") == 1
+    clock[0] = 1.0
+    progress(ProgressEvent("Date", 2, 4, 500, 1000))
+    progress(ProgressEvent("Hash", 3, 4, 0, 10))   # cambio fase: sempre mostrato, riga nuova
+    progress.close()
+    assert err.getvalue().count("\r") == 3 and err.getvalue().count("\n") == 2
+
+
+@pytest.mark.real_cache
+def test_cache_vera_creata_e_riusata_dalla_seconda_esecuzione(tree, monkeypatch):
+    from fileorganizer import hashing
+    make_tree(tree, {"a/x.jpg": "SAME", "b/y.jpg": "SAME"})
+    patch_dates(monkeypatch, DAY)
+    created = []
+    real = hashing.default_hasher
+    def spy(roots):
+        created.append(real(roots))
+        return created[-1]
+    monkeypatch.setattr(hashing, "default_hasher", spy)
+    code, _out, _err = call(["organize", str(tree), "--dry-run"], monkeypatch)
+    assert code == 0 and (tree / ".fileorganizer/hash_cache.sqlite3").exists()
+    call(["organize", str(tree), "--dry-run"], monkeypatch)
+    assert [h.calls for h in created] == [2, 0]

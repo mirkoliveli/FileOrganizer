@@ -29,3 +29,13 @@ Consegnati nucleo, CLI, GUI e test. Decisioni:
 - **Cartelle vuote**: in Riordina restano protette `YYYY_MM`, `senza_data`, `duplicati` (regola v1 invariata); in "solo duplicati" si rimuovono anche quelle.
 - **Live Photo e duplicati**: i `.mov` sidecar partecipano al confronto come possibili originali (mai marcati duplicati). Trovato sull'archivio reale: `duplicati/IMG_7125.MOV` era identico al `.MOV` di `2014_12_02.jpg` e il riordino completo l'avrebbe spostato in `2014_12/` come file unico.
 - **Icona**: SVG + PNG in `fileorganizer/assets/`, icona della finestra Tk, `packaging/install-launcher.sh` per il menu applicazioni (non eseguito automaticamente: scrive nella home).
+
+## 2026-12-13 (3): cache degli hash e avanzamento a fasi
+- **Hash solo dove serve**: un file è letto solo se la sua dimensione coincide con quella di almeno un altro candidato (file da ordinare, `.mov` Live Photo, media già in destinazione); regola unica per Riordina e Solo duplicati (`hashing.hash_shared_sizes`). Conseguenza: `PlanEntry.hash` e `moves[].hash` del log possono essere `null`; non serve all'annullamento. Duplicati e scelta dell'originale non cambiano.
+- **Cache SQLite** (`sqlite3` della libreria standard) in `<cartella di lavoro>/.fileorganizer/hash_cache.sqlite3`, una per radice, chiave (percorso relativo, dimensione, `mtime_ns`), scrittura a lotti, nessun WAL (poco affidabile su exFAT/USB). Ogni errore la disattiva con un avviso e si calcola senza cache. Mai usata da `_delete_verified`: l'eliminazione resta protetta dal confronto byte per byte.
+- **Interruzione a ogni blocco da 1 MiB** durante l'hash (`PlanCancelled` spostata in `models`); la cache salva i file già completati.
+- **Avanzamento a fasi con nome** (`progress.ProgressEvent`, una sola callback per anteprima, esecuzione e undo; la vecchia `(fatti, totale, percorso)` è sostituita): hash a byte, barra che riparte a ogni fase, stima con media mobile mostrata dopo 5 s e l'1% dei byte. CLI su stderr solo se è un terminale.
+- **Scartati/rimandati**: nessun hash in parallelo (dischi meccanici); nessuna cache delle date (da rivalutare dopo le misure); confronto parziale dei primi/ultimi KB solo se servirà.
+
+## 2026-12-13 (3): anteprima a 7 colonne
+- **Percorso e filename in colonne separate** (richiesta dell'utente): "Percorso originale", "Filename originale", "Percorso nuovo", "Filename nuovo", poi "Fonte data", "Duplicato", "Stato". Dove non c'è un nuovo percorso (duplicati saltati, file da eliminare) le due colonne "nuovo" mostrano "-". La finestra parte a 1300 px, i percorsi si allargano con la finestra, le altre colonne restano fisse; aggiunta la barra di scorrimento orizzontale. Vale per GUI e anteprima CLI (`" | "` come separatore).

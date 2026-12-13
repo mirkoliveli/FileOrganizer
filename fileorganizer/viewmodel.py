@@ -5,13 +5,16 @@ così è testabile da terminale; i widget restano un involucro sottile.
 """
 
 from dataclasses import dataclass
-from typing import List, Tuple
+import math
+from typing import List, Optional, Tuple
 
 from .models import (MODE_DUPLICATES, DateSource, DupAction, EntryStatus, Plan, PlanEntry,
                      ROLE_MAIN)
 from .planner import effective_action
+from .progress import PHASE_HASH, ProgressEvent
 
-COLUMNS: Tuple[str, ...] = ("Da", "A", "Fonte data", "Duplicato", "Stato")
+COLUMNS: Tuple[str, ...] = ("Percorso originale", "Filename originale", "Percorso nuovo",
+                            "Filename nuovo", "Fonte data", "Duplicato", "Stato")
 
 SOURCE_LABELS = {
     DateSource.EXIF: "EXIF",
@@ -42,7 +45,7 @@ def available_actions(mode: str) -> List[DupAction]:
 class Row:
     """Riga dell'anteprima: valori per colonna, tag di stile e voce di origine."""
 
-    values: Tuple[str, str, str, str, str]
+    values: Tuple[str, ...]
     tags: Tuple[str, ...]
     entry: PlanEntry
 
@@ -82,8 +85,10 @@ def format_rows(plan: Plan) -> List[Row]:
             action = effective_action(_main_of(plan, entry), plan)
             dup_text = f"Sì, di {entry.duplicate_of} ({ACTION_LABELS[action]})"
         values = (
-            str(entry.source),
-            str(entry.target) if entry.target else "-",
+            str(entry.source.parent),
+            entry.source.name,
+            str(entry.target.parent) if entry.target else "-",
+            entry.target.name if entry.target else "-",
             SOURCE_LABELS[entry.date_source],
             dup_text,
             status_label(entry),
@@ -108,6 +113,113 @@ def format_size(size: int) -> str:
             return f"{int(value)} {unit}" if unit == "B" else f"{value:.1f} {unit}"
         value /= 1024
     return f"{value:.1f} TB"
+
+
+def format_count(number: int) -> str:
+    """Intero con il punto come separatore delle migliaia (1240 -> "1.240")."""
+    return f"{number:,}".replace(",", ".")
+
+
+def _decimal(value: float, digits: int = 1) -> str:
+    """Numero con la virgola decimale."""
+    return f"{value:.{digits}f}".replace(".", ",")
+
+
+def format_size_pair(done: int, total: int) -> str:
+    """Due dimensioni nell'unità del totale: "3,2 / 8,8 GB"."""
+    units = ("B", "KB", "MB", "GB", "TB")
+    index = 0
+    while index < len(units) - 1 and total >= 1024 ** (index + 1):
+        index += 1
+    scale = 1024 ** index
+    if index == 0:
+        return f"{done} / {total} B"
+    return f"{_decimal(done / scale)} / {_decimal(total / scale)} {units[index]}"
+
+
+def format_rate(bytes_per_second: float) -> str:
+    """Velocità leggibile: "41 MB/s", "8,5 MB/s", "300 KB/s"."""
+    mega = bytes_per_second / (1024 * 1024)
+    if mega >= 10:
+        return f"{round(mega)} MB/s"
+    if mega >= 1:
+        return f"{_decimal(mega)} MB/s"
+    return f"{round(bytes_per_second / 1024)} KB/s"
+
+
+def format_eta(seconds: float) -> str:
+    """Tempo residuo approssimato: "~45 s" (multipli di 5), "~2 min", "~1 h 05 min"."""
+    if seconds < 60:
+        return f"~{max(5, int(round(seconds / 5.0)) * 5)} s"
+    minutes = int(math.ceil(seconds / 60.0))
+    if minutes < 60:
+        return f"~{minutes} min"
+    return f"~{minutes // 60} h {minutes % 60:02d} min"
+
+
+class RateEstimator:
+    """Velocità (media mobile esponenziale) e tempo residuo dai byte letti.
+
+    Non restituisce nulla finché non ci sono dati sufficienti (almeno 5 s di fase e
+    l'1% dei byte), così la stima non salta; riparte da zero a ogni cambio di fase.
+    """
+    ALPHA = 0.2
+    MIN_ELAPSED = 5.0
+    MIN_FRACTION = 0.01
+    MIN_STEP = 0.5
+
+    def __init__(self):
+        self._phase: Optional[Tuple[str, int]] = None
+        self._last_t = 0.0
+        self._last_bytes = 0
+        self._rate: Optional[float] = None
+
+    def update(self, event: ProgressEvent) -> Optional[Tuple[float, float]]:
+        """Aggiorna con l'evento; restituisce (byte/s, secondi residui) o None."""
+        phase = (event.phase, event.phase_index)
+        if phase != self._phase:
+            self._phase = phase
+            self._last_t, self._last_bytes, self._rate = event.elapsed, event.bytes_done, None
+            return None
+        step = event.elapsed - self._last_t
+        if step >= self.MIN_STEP:
+            instant = (event.bytes_done - self._last_bytes) / step
+            self._rate = (instant if self._rate is None
+                          else self.ALPHA * instant + (1 - self.ALPHA) * self._rate)
+            self._last_t, self._last_bytes = event.elapsed, event.bytes_done
+        if (event.bytes_total <= 0 or self._rate is None or self._rate <= 0
+                or event.elapsed < self.MIN_ELAPSED
+                or event.bytes_done < self.MIN_FRACTION * event.bytes_total):
+            return None
+        return self._rate, max(0.0, (event.bytes_total - event.bytes_done) / self._rate)
+
+
+def progress_fraction(event: ProgressEvent) -> float:
+    """Frazione completata (0..1): a byte nella fase di hash, altrimenti per file."""
+    if event.bytes_total > 0:
+        return min(1.0, event.bytes_done / event.bytes_total)
+    if event.total > 0:
+        return min(1.0, event.done / event.total)
+    return 0.0
+
+
+def status_text(event: ProgressEvent, estimator: Optional[RateEstimator] = None) -> str:
+    """Testo sotto la barra: fase, contatori e (per l'hash) GB, MB/s e tempo residuo."""
+    label = f"{event.phase} {event.phase_index}/{event.phase_count}"
+    if event.total == 0:
+        return f"{label}…"
+    parts = [f"{format_count(event.done)} / {format_count(event.total)}"
+             + (" file" if event.phase == PHASE_HASH else "")]
+    if event.phase == PHASE_HASH and event.bytes_total > 0:
+        parts.append(format_size_pair(min(event.bytes_done, event.bytes_total),
+                                      event.bytes_total))
+        estimate = estimator.update(event) if estimator is not None else None
+        if estimate is not None:
+            parts.append(format_rate(estimate[0]))
+            parts.append(format_eta(estimate[1]))
+    elif event.path is not None:
+        parts.append(str(event.path))
+    return f"{label}: " + " · ".join(parts)
 
 
 def summary_text(counts: dict) -> str:

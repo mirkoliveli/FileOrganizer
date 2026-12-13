@@ -10,20 +10,19 @@ import os
 from datetime import datetime
 from itertools import count
 from pathlib import Path
-from typing import Callable, Dict, Iterator, List, Optional, Set, Tuple
+from typing import Dict, Iterator, List, Optional, Sequence, Set, Tuple
 
 from . import scanner
 from .dates import DateResolver
 from .formats import LIVE_PHOTO_EXTENSION, is_photo
-from .hashing import HashCache
-from .models import (MODE_DUPLICATES, ROLE_MAIN, ROLE_SIDECAR, DateSource, DupAction,
+from . import hashing
+from .models import (MODE_DUPLICATES, PlanCancelled, ROLE_MAIN, ROLE_SIDECAR, DateSource, DupAction,
                      EntryStatus, Plan, PlanEntry)
 
-ProgressFn = Callable[[int, int, Path], None]
+from .progress import PHASE_COMPARE, PHASE_DATES, PHASE_SCAN, PhaseTracker, ProgressFn
 
-
-class PlanCancelled(Exception):
-    """Sollevata da `build_plan` quando l'utente interrompe l'anteprima."""
+# `PlanCancelled` vive in `models`; resta importabile da qui (`from .planner import PlanCancelled`).
+__all__ = ["PlanCancelled", "ProgressFn"]
 
 
 def _check_cancel(cancel_event) -> None:
@@ -78,41 +77,46 @@ def _keeper_key(path: Path, dest: Path):
     return (in_dups, not scanner.is_organized_path(dest, path), str(path))
 
 
-def _detect_duplicates(entries: List[PlanEntry], dest: Path, hasher,
-                       cancel_event=None) -> None:
-    """Calcola l'hash dei file principali e marca i duplicati (in-place).
+def _detect_duplicates(entries: List[PlanEntry], dest: Path, hasher, tracker: PhaseTracker,
+                       cancel_event=None, dest_media: Sequence[Path] = ()) -> List[Path]:
+    """Calcola l'hash dove serve e marca i duplicati (in-place).
 
-    Confronto tra tutti i file principali del piano e con i file già presenti in
-    destinazione fuori dall'origine (hashati solo se la dimensione coincide con quella di
-    un file del piano). Anche i `.mov` delle Live Photo (sidecar) partecipano come possibili
-    originali, ma non sono mai marcati duplicati: seguono il loro file principale.
-    L'originale di ogni gruppo è scelto da `_keeper_key`; le altre copie del piano sono
-    duplicati. Controlla `cancel_event` a ogni file.
+    Candidati: i file principali del piano, i `.mov` delle Live Photo (sidecar: possibili
+    originali, mai marcati duplicati) e i media già in destinazione fuori dall'origine
+    (`dest_media`). Solo i candidati la cui dimensione coincide con quella di almeno un
+    altro vengono hashati (`hashing.hash_shared_sizes`); gli altri non vengono letti e
+    il loro `PlanEntry.hash` resta None. L'originale di ogni gruppo è scelto da
+    `_keeper_key`; le altre copie del piano sono duplicati. Fasi "Hash" e "Confronto".
+    Restituisce i file principali non leggibili (esclusi dal confronto).
     """
     mains = sorted((e for e in entries if e.role == ROLE_MAIN), key=lambda e: str(e.source))
-    sizes: Set[int] = {entry.source.stat().st_size for entry in mains}
-    own = {e.source for e in entries}
-    groups: Dict[str, List[Tuple[Path, Optional[PlanEntry]]]] = {}
-    for entry in entries:  # il .mov di una Live Photo può essere l'originale di una copia
-        if entry.role == ROLE_SIDECAR and entry.source.suffix.lower() == LIVE_PHOTO_EXTENSION:
-            _check_cancel(cancel_event)
-            try:
-                if entry.source.stat().st_size in sizes:
-                    groups.setdefault(hasher(entry.source), []).append((entry.source, None))
-            except OSError:
-                continue
-    for existing in scanner.scan_dest_media(dest, exclude=own):
+    items: List[Tuple[Path, int]] = []
+    unreadable: List[Path] = []
+    for entry in mains:
+        try:
+            items.append((entry.source, entry.source.stat().st_size))
+        except OSError:
+            unreadable.append(entry.source)
+    extras = [e.source for e in entries
+              if e.role == ROLE_SIDECAR and e.source.suffix.lower() == LIVE_PHOTO_EXTENSION]
+    for path in list(extras) + list(dest_media):
         _check_cancel(cancel_event)
         try:
-            if existing.stat().st_size in sizes:
-                groups.setdefault(hasher(existing), []).append((existing, None))
+            items.append((path, path.stat().st_size))
         except OSError:
             continue
-    for entry in mains:
-        _check_cancel(cancel_event)
-        entry.hash = hasher(entry.source)
-        groups.setdefault(entry.hash, []).append((entry.source, entry))
+    digests, failed = hashing.hash_shared_sizes(items, hasher, tracker, cancel_event)
+    unreadable.extend(p for p in failed if p in {e.source for e in mains})
+    tracker.start(PHASE_COMPARE, total=len(mains))
+    main_of = {e.source: e for e in mains}
+    groups: Dict[str, List[Tuple[Path, Optional[PlanEntry]]]] = {}
+    for path in sorted(digests, key=str):
+        entry = main_of.get(path)
+        if entry is not None:
+            entry.hash = digests[path]
+        groups.setdefault(digests[path], []).append((path, entry))
     for members in groups.values():
+        _check_cancel(cancel_event)
         if len(members) < 2:
             continue
         keeper = min((path for path, _entry in members), key=lambda p: _keeper_key(p, dest))
@@ -120,53 +124,74 @@ def _detect_duplicates(entries: List[PlanEntry], dest: Path, hasher,
             if entry is not None and path != keeper:
                 entry.is_duplicate = True
                 entry.duplicate_of = keeper
+    return unreadable
 
 
 def build_plan(source, dest=None, dup_action: DupAction = DupAction.MOVE,
                resolver: Optional[DateResolver] = None, hasher=None,
                progress_cb: Optional[ProgressFn] = None, cancel_event=None) -> Plan:
     """Scansiona TUTTO `source` (anche `YYYY_MM`, `senza_data`, `duplicati`) e costruisce il piano.
-
-    Non modifica nulla sul disco. I file già al posto giusto risultano "già a posto".
-
+    Non modifica nulla sul disco, salvo la cache degli hash (`.fileorganizer/hash_cache.sqlite3`).
+    I file già al posto giusto risultano "già a posto".
     Parametri:
         source: cartella di origine (obbligatoria).
         dest: cartella di destinazione (None = come l'origine).
         dup_action: azione globale sui duplicati.
         resolver: `DateResolver` (iniettabile nei test).
-        hasher: callable `hasher(path) -> str` (default `HashCache`).
-        progress_cb: `cb(fatti, totale, percorso)` chiamata a ogni file analizzato.
-        cancel_event: `threading.Event`; se impostato solleva `PlanCancelled`.
+        hasher: callable `hasher(path) -> str` (default: `hashing.default_hasher`, con
+            cache su disco nelle radici di origine e destinazione).
+        progress_cb: `cb(ProgressEvent)`; fasi 1/4 Scansione, 2/4 Date, 3/4 Hash,
+            4/4 Confronto.
+        cancel_event: `threading.Event`; se impostato solleva `PlanCancelled` (anche
+            a metà di un file in corso di hash).
     """
     source = Path(source)
     dest_root = resolve_dest(source, str(dest) if dest else None)
     resolver = resolver or DateResolver()
-    hasher = hasher or HashCache()
+    own_hasher = hasher is None
+    hasher = hasher or hashing.default_hasher([source, dest_root])
+    tracker = PhaseTracker(progress_cb, 4)
     plan = Plan(source_root=source, dest_root=dest_root, dup_action=dup_action)
-
-    found = scanner.scan(source, dest_root, include_managed=True)  # ricontrolla TUTTO
-    _check_cancel(cancel_event)
-    groups = _group_files(found)
-    total = sum(1 + len(side) for _main, side in groups)
-    done = 0
-    for gid, (main, sidecars) in enumerate(groups):
+    try:
+        tracker.start(PHASE_SCAN)
+        found = scanner.scan(source, dest_root, include_managed=True)  # ricontrolla TUTTO
         _check_cancel(cancel_event)
-        when, how = resolver.resolve(main)
-        plan.entries.append(PlanEntry(main, ROLE_MAIN, gid, when, how))
-        for side in sidecars:
-            plan.entries.append(PlanEntry(side, ROLE_SIDECAR, gid, when, how))
-        done += 1 + len(sidecars)
-        if progress_cb:
-            progress_cb(done, total, main)
-
-    _detect_duplicates(plan.entries, dest_root, hasher, cancel_event)
-    for group in plan.groups():  # i sidecar ereditano lo stato di duplicato del principale
-        for entry in group[1:]:
-            entry.is_duplicate, entry.duplicate_of = group[0].is_duplicate, group[0].duplicate_of
-    if resolver.ffprobe_missing:
-        plan.notes.append("ffprobe non trovato: per i video si usano nome file e mtime "
-                          "(installare il pacchetto ffmpeg).")
-    finalize(plan)
+        groups = _group_files(found)
+        own = {p for main, side in groups for p in [main, *side]}
+        dest_media = scanner.scan_dest_media(dest_root, exclude=own)
+        _check_cancel(cancel_event)
+        tracker.set_total(len(own) + len(dest_media))
+        tracker.advance(len(own) + len(dest_media))
+        total = sum(1 + len(side) for _main, side in groups)
+        done = 0
+        tracker.start(PHASE_DATES, total=total)
+        for gid, (main, sidecars) in enumerate(groups):
+            _check_cancel(cancel_event)
+            when, how = resolver.resolve(main)
+            plan.entries.append(PlanEntry(main, ROLE_MAIN, gid, when, how))
+            for side in sidecars:
+                plan.entries.append(PlanEntry(side, ROLE_SIDECAR, gid, when, how))
+            done += 1 + len(sidecars)
+            tracker.advance(done, main)
+        unreadable = _detect_duplicates(plan.entries, dest_root, hasher, tracker,
+                                        cancel_event, dest_media)
+        for group in plan.groups():  # i sidecar ereditano lo stato di duplicato del principale
+            for entry in group[1:]:
+                entry.is_duplicate, entry.duplicate_of = group[0].is_duplicate, group[0].duplicate_of
+        if resolver.ffprobe_missing:
+            plan.notes.append("ffprobe non trovato: per i video si usano nome file e mtime "
+                              "(installare il pacchetto ffmpeg).")
+        if unreadable:
+            plan.notes.append(f"{len(unreadable)} file non leggibili: non confrontati per i duplicati.")
+        finalize(plan)
+        tracker.finish()
+    finally:
+        flush = getattr(hasher, "flush", None)
+        if flush is not None:
+            flush()
+        if own_hasher and hasattr(hasher, "close"):
+            hasher.close()
+    plan.notes.extend(getattr(hasher, "notes", []))
     return plan
 
 

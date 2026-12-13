@@ -10,13 +10,13 @@ occupati vengono segnalati e saltati. I file spazzatura eliminati dalla pulizia
 import os
 import shutil
 from pathlib import Path
-from typing import Callable, Optional
+from typing import Optional
 
 from . import journal
 from .fsutil import remove_if_empty
 from .models import UndoResult
+from .progress import PHASE_UNDO, PhaseTracker, ProgressFn
 
-ProgressFn = Callable[[int, int, Path], None]
 
 
 class AlreadyUndoneError(ValueError):
@@ -28,7 +28,7 @@ def undo(log_path, progress_cb: Optional[ProgressFn] = None) -> UndoResult:
 
     Parametri:
         log_path: percorso del log JSON.
-        progress_cb: `cb(fatti, totale, percorso)` dopo ogni file elaborato.
+        progress_cb: `cb(ProgressEvent)`, fase unica "Ripristino" (1/1), a ogni file.
 
     Il log viene marcato `undone` (stato `undone`) solo se non ci sono errori di I/O;
     i dettagli dell'annullamento finiscono comunque in `undo_report`.
@@ -49,6 +49,8 @@ def undo(log_path, progress_cb: Optional[ProgressFn] = None) -> UndoResult:
                 result.errors.append({"path": directory, "message": str(exc)})
 
     moves = list(reversed(data.get("moves", [])))
+    tracker = PhaseTracker(progress_cb, 1)
+    tracker.start(PHASE_UNDO, total=len(moves))
     for index, move in enumerate(moves, start=1):
         original, new = Path(move["original"]), Path(move["new"])
         if not os.path.lexists(new):
@@ -62,8 +64,7 @@ def undo(log_path, progress_cb: Optional[ProgressFn] = None) -> UndoResult:
                 result.restored += 1
             except OSError as exc:
                 result.errors.append({"path": str(new), "message": str(exc)})
-        if progress_cb:
-            progress_cb(index, len(moves), original)
+        tracker.advance(index, original)
 
     junk: list = []
     for directory in reversed(data.get("created_dirs", [])):  # prima le più profonde

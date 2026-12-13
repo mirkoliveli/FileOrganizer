@@ -6,6 +6,7 @@ Tutte le dipendenze di I/O (stdout, input) sono iniettabili per i test.
 
 import argparse
 import sys
+import time
 from pathlib import Path
 from typing import List, Optional
 
@@ -15,7 +16,8 @@ from .executor import execute
 from .models import DupAction
 from .planner import build_plan, resolve_dest
 from .undo import AlreadyUndoneError, undo
-from .viewmodel import COLUMNS, format_rows, summary_text
+from .progress import ProgressEvent
+from .viewmodel import COLUMNS, RateEstimator, format_rows, status_text, summary_text
 
 DUP_CHOICES = {"skip": DupAction.SKIP, "move": DupAction.MOVE, "keep": DupAction.KEEP,
                "delete": DupAction.DELETE}
@@ -50,8 +52,52 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
+class TtyProgress:
+    """Avanzamento su stderr, solo se è un terminale; aggiorna una sola riga (`\\r`).
+
+    Limitato a un aggiornamento ogni `interval` secondi; il cambio di fase e il
+    completamento della fase vengono sempre mostrati. Chiamare `close()` prima di
+    stampare altro, per andare a capo.
+    """
+
+    def __init__(self, err, interval: float = 0.5, clock=time.monotonic):
+        self._err = err
+        self._interval = interval
+        self._clock = clock
+        self._estimator = RateEstimator()
+        self._last = float("-inf")
+        self._phase = None
+        self._open = False
+
+    @classmethod
+    def for_stream(cls, err) -> Optional["TtyProgress"]:
+        """Crea l'avanzamento solo se `err` è un terminale, altrimenti None (silenzio)."""
+        isatty = getattr(err, "isatty", None)
+        return cls(err) if isatty is not None and isatty() else None
+
+    def __call__(self, event: ProgressEvent) -> None:
+        """Callback di avanzamento (stesso thread del lavoro)."""
+        text = status_text(event, self._estimator)
+        phase = (event.phase, event.phase_index)
+        now = self._clock()
+        changed = phase != self._phase
+        finished = event.total > 0 and event.done >= event.total
+        if not (changed or finished or now - self._last >= self._interval):
+            return
+        if changed and self._open:
+            print(file=self._err)
+        self._phase, self._last, self._open = phase, now, True
+        print(f"\r\x1b[K{text}", end="", file=self._err, flush=True)
+
+    def close(self) -> None:
+        """Va a capo se una riga di avanzamento è rimasta aperta."""
+        if self._open:
+            print(file=self._err)
+            self._open = False
+
+
 def _print_preview(plan, out) -> None:
-    """Stampa la tabella dell'anteprima: da -> a, fonte, duplicato, stato."""
+    """Stampa la tabella dell'anteprima: percorso e filename (originale, nuovo), fonte, duplicato, stato."""
     print(" | ".join(COLUMNS), file=out)
     for row in format_rows(plan):
         print(" | ".join(row.values), file=out)
@@ -77,7 +123,10 @@ def _organize(args, out, err, input_fn) -> int:
         return 2
     dest = resolve_dest(source, args.dest)
     action = DUP_CHOICES[args.duplicates]
-    plan = build_plan(source, dest, dup_action=action)
+    tty = TtyProgress.for_stream(err)
+    plan = build_plan(source, dest, dup_action=action, progress_cb=tty)
+    if tty:
+        tty.close()
     print(f"Azione sui duplicati: {args.duplicates}", file=out)
     _print_preview(plan, out)
     print(summary_text(plan.summary()), file=out)
@@ -90,7 +139,10 @@ def _organize(args, out, err, input_fn) -> int:
     if not args.yes and not _confirm(action, out, input_fn):
         print("Operazione annullata dall'utente.", file=out)
         return 0
-    result = execute(plan)
+    tty = TtyProgress.for_stream(err)
+    result = execute(plan, progress_cb=tty)
+    if tty:
+        tty.close()
     print(summary_text(result.summary), file=out)
     if result.log_path:
         print(f"Log: {result.log_path}", file=out)
@@ -106,7 +158,10 @@ def _duplicates(args, out, err, input_fn) -> int:
         print(f"Errore: cartella non trovata: {source}", file=err)
         return 2
     action = DEDUPE_CHOICES[args.action]
-    plan = build_dedupe_plan(source, action)
+    tty = TtyProgress.for_stream(err)
+    plan = build_dedupe_plan(source, action, progress_cb=tty)
+    if tty:
+        tty.close()
     print(f"Azione sui duplicati: {args.action}", file=out)
     _print_preview(plan, out)
     print(summary_text(plan.summary()), file=out)
@@ -119,7 +174,10 @@ def _duplicates(args, out, err, input_fn) -> int:
     if not args.yes and not _confirm(action, out, input_fn):
         print("Operazione annullata dall'utente.", file=out)
         return 0
-    result = execute(plan)
+    tty = TtyProgress.for_stream(err)
+    result = execute(plan, progress_cb=tty)
+    if tty:
+        tty.close()
     print(summary_text(result.summary), file=out)
     if result.log_path:
         print(f"Log: {result.log_path}", file=out)
@@ -141,7 +199,12 @@ def _undo(args, out, err) -> int:
             print("Nessuna operazione da annullare.", file=err)
             return 2
     try:
-        result = undo(log_path)
+        tty = TtyProgress.for_stream(err)
+        try:
+            result = undo(log_path, progress_cb=tty)
+        finally:
+            if tty:
+                tty.close()
     except AlreadyUndoneError as exc:
         print(f"Errore: {exc}", file=err)
         return 2

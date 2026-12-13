@@ -32,7 +32,8 @@ from .models import MODE_DUPLICATES, MODE_ORGANIZE, DupAction
 from .planner import (PlanCancelled, build_plan, resolve_dest, set_entry_action,
                       set_global_action)
 from .undo import undo
-from .viewmodel import (ACTION_LABELS, COLUMNS, MODE_LABELS, available_actions, format_rows,
+from .viewmodel import (ACTION_LABELS, COLUMNS, MODE_LABELS, RateEstimator, available_actions,
+                        format_rows, progress_fraction, status_text,
                         format_size, summary_text)
 
 UNAVAILABLE_MSG = ("Tkinter non disponibile (installare python3-tk) "
@@ -71,6 +72,8 @@ class App:
         self.dest_var = tk.StringVar()
         self.mode_var = tk.StringVar(value=MODE_LABELS[MODE_ORGANIZE])
         self.dup_var = tk.StringVar(value=ACTION_LABELS[DupAction.MOVE])
+        self._estimator = RateEstimator()
+        self._bar_indeterminate = False
         self.status_var = tk.StringVar(value="Scegliere la cartella di origine.")
         self._build()
         self.source_var.trace_add("write", self._on_paths_changed)
@@ -91,7 +94,7 @@ class App:
     def _build(self) -> None:
         """Crea campi, pulsanti, tabella di anteprima e barra di avanzamento."""
         self.root.title("FileOrganizer")
-        self.root.geometry("1000x560")
+        self.root.geometry("1300x560")
         top = ttk.Frame(self.root, padding=8)
         top.pack(fill="x")
         top.columnconfigure(1, weight=1)
@@ -128,17 +131,24 @@ class App:
 
         frame = ttk.Frame(self.root, padding=8)
         frame.pack(fill="both", expand=True)
+        frame.columnconfigure(0, weight=1)
+        frame.rowconfigure(0, weight=1)
         self.tree = ttk.Treeview(frame, columns=COLUMNS, show="headings", selectmode="browse")
-        for name, width in zip(COLUMNS, (300, 300, 110, 220, 120)):
+        # Percorsi e filename si allargano con la finestra; le altre colonne restano fisse.
+        layout = ((240, True), (150, True), (240, True), (150, True),
+                  (95, False), (190, False), (150, False))
+        for name, (width, stretch) in zip(COLUMNS, layout):
             self.tree.heading(name, text=name)
-            self.tree.column(name, width=width, anchor="w")
+            self.tree.column(name, width=width, anchor="w", stretch=stretch)
         self.tree.tag_configure("dup", background="#fff3cd")
         self.tree.tag_configure("senzadata", background="#f8d7da")
         self.tree.tag_configure("elimina", background="#f5b7b1")
-        scroll = ttk.Scrollbar(frame, orient="vertical", command=self.tree.yview)
-        self.tree.configure(yscrollcommand=scroll.set)
-        self.tree.pack(side="left", fill="both", expand=True)
-        scroll.pack(side="right", fill="y")
+        vscroll = ttk.Scrollbar(frame, orient="vertical", command=self.tree.yview)
+        hscroll = ttk.Scrollbar(frame, orient="horizontal", command=self.tree.xview)
+        self.tree.configure(yscrollcommand=vscroll.set, xscrollcommand=hscroll.set)
+        self.tree.grid(row=0, column=0, sticky="nsew")
+        vscroll.grid(row=0, column=1, sticky="ns")
+        hscroll.grid(row=1, column=0, sticky="ew")
         self.tree.bind("<Button-3>", self._row_menu)
 
         foot = ttk.Frame(self.root, padding=8)
@@ -221,6 +231,8 @@ class App:
     def _start_worker(self, kind: str, task) -> None:
         """Avvia `task(messages)` in un thread; ogni errore diventa un messaggio ("error", testo)."""
         self.busy = kind
+        self._estimator = RateEstimator()
+        self._set_bar_indeterminate(False)
         self.progress.configure(value=0)
         self._refresh_buttons()
 
@@ -232,9 +244,19 @@ class App:
 
         threading.Thread(target=runner, daemon=True).start()
 
-    def _progress_cb(self, done, total, path) -> None:
-        """Callback dei thread: inoltra l'avanzamento alla coda (nessun widget toccato)."""
-        self.messages.put(("progress", done, total, str(path)))
+    def _progress_cb(self, event) -> None:
+        """Callback dei thread: inoltra l'evento alla coda (nessun widget toccato)."""
+        self.messages.put(("progress", event))
+
+    def _set_bar_indeterminate(self, on: bool) -> None:
+        """Barra a scorrimento (fase di durata ignota) oppure determinata."""
+        if on and not self._bar_indeterminate:
+            self.progress.configure(mode="indeterminate")
+            self.progress.start(50)
+        elif not on and self._bar_indeterminate:
+            self.progress.stop()
+            self.progress.configure(mode="determinate")
+        self._bar_indeterminate = on
 
     def _start_preview(self) -> None:
         """Calcola il piano in un thread (scansione, date, hash)."""
@@ -365,9 +387,13 @@ class App:
         """Gestisce un messaggio: avanzamento, piano pronto, esecuzione/annullamento finiti, errore."""
         kind = message[0]
         if kind == "progress":
-            _, done, total, path = message
-            self.progress.configure(maximum=max(total, 1), value=done)
-            self.status_var.set(f"{done}/{total}  {path}")
+            event = message[1]
+            self.status_var.set(status_text(event, self._estimator))
+            if event.total == 0:
+                self._set_bar_indeterminate(True)
+            else:
+                self._set_bar_indeterminate(False)
+                self.progress.configure(maximum=1000, value=int(progress_fraction(event) * 1000))
             return
         self.busy = None
         if kind == "plan":
@@ -403,6 +429,7 @@ class App:
         elif kind == "error":
             messagebox.showerror("Errore", message[1])
             self.status_var.set("Errore: " + message[1])
+        self._set_bar_indeterminate(False)
         self.progress.configure(value=0)
         self._refresh_buttons()
 

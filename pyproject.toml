@@ -1,2 +1,3 @@
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+markers = ["real_cache: usa la cache degli hash su disco (SQLite) invece di quella in memoria"]

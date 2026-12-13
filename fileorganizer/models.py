@@ -10,6 +10,10 @@ from pathlib import Path
 from typing import Dict, List, Optional
 
 
+class PlanCancelled(Exception):
+    """Sollevata quando l'utente interrompe l'anteprima (anche a metà di un file in hash)."""
+
+
 class DateSource(str, Enum):
     """Fonte da cui è stata ricavata la data di un file (cascata della spec)."""
 

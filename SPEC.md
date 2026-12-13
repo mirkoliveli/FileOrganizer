@@ -38,7 +38,7 @@ Per ogni file si registra la fonte usata.
 `.xmp`, `.aae` e il `.MOV` abbinato a un'immagine (Live Photo, stesso nome base) seguono il file principale e ne prendono il nuovo nome (stessa base, propria estensione). La data è quella del file principale.
 
 ## Duplicati
-- Duplicato = stesso contenuto (hash, es. SHA-256), indipendentemente dal nome.
+- Duplicato = stesso contenuto (hash, es. SHA-256), indipendentemente dal nome. L'hash si calcola solo per i file la cui dimensione coincide con quella di almeno un altro candidato (file da ordinare, `.mov` Live Photo, media già in destinazione); gli hash sono ricordati in una cache su disco (`.fileorganizer/hash_cache.sqlite3`, percorsi relativi) mai usata per la verifica prima dell'eliminazione.
 - Gestiti nell'anteprima: colonna "duplicato", azione globale (sposta in `duplicati/` (predefinita) / salta / tieni entrambi) modificabile per singolo file.
 - Il confronto avviene anche con i file già presenti nella destinazione.
 - Elimina definitivamente: disponibile anche in *Riordina*, con le stesse garanzie di *Solo duplicati* (doppia conferma, verifica byte per byte, sidecar mai eliminati, tutto nel log). Le eliminazioni vengono dopo gli spostamenti: l'originale si cerca dove si trova ora.
@@ -57,13 +57,14 @@ Menu **Operazione**: *Riordina* (flusso sopra) oppure *Solo duplicati*, che cerc
 ## Flusso (GUI)
 1. Selezione cartella origine (obbligatoria) e destinazione (opzionale).
 2. Scansione ricorsiva di TUTTA la cartella di origine (anche `YYYY_MM`, `senza_data`, `duplicati`) e calcolo del piano: ogni azione ricontrolla tutto; i file già al posto sono "Già a posto".
-3. **Anteprima obbligatoria**: tabella da -> a, fonte della data, duplicati, senza data. Nessuno spostamento senza conferma.
-4. Esecuzione con barra di avanzamento e pulsante **Interrompi** (attivo anche durante l'anteprima; in esecuzione i file già spostati restano al nuovo posto e sono registrati nel log).
+2b. L'anteprima mostra fasi con nome (Riordina: 1/4 Scansione, 2/4 Date, 3/4 Hash, 4/4 Confronto; Solo duplicati: 1/3 Scansione, 2/3 Hash, 3/3 Confronto), barra che riparte a ogni fase; nell'hash avanza a byte con file, GB, MB/s e tempo residuo. **Interrompi** agisce a ogni blocco da 1 MiB.
+3. **Anteprima obbligatoria**: tabella con 7 colonne (percorso originale, filename originale, percorso nuovo, filename nuovo, fonte della data, duplicato, stato), duplicati, senza data. Nessuno spostamento senza conferma.
+4. Esecuzione con barra di avanzamento a fasi (Spostamento, Verifica ed eliminazione) e pulsante **Interrompi** (attivo anche durante l'anteprima; in esecuzione i file già spostati restano al nuovo posto e sono registrati nel log).
 5. Rimozione delle cartelle rimaste vuote (ignorando `Thumbs.db`, `.DS_Store` e simili). Mai rimuovere la radice di origine né le cartelle `YYYY_MM` / `senza_data` / `duplicati`.
 6. Riepilogo finale: spostati, saltati, duplicati, senza data, errori.
 
 ## Log e annullamento
-- Ogni esecuzione scrive un log JSON nella destinazione (es. `.fileorganizer/log_<timestamp>.json`) con: percorso originale, nuovo percorso, fonte della data, hash, cartelle rimosse.
+- Ogni esecuzione scrive un log JSON nella destinazione (es. `.fileorganizer/log_<timestamp>.json`) con: percorso originale, nuovo percorso, fonte della data, hash (facoltativo: assente per i file con dimensione unica), cartelle rimosse.
 - Pulsante **Annulla ultima operazione** nella GUI (come "annulla" di Windows): riporta i file ai percorsi originali, ricrea le cartelle rimosse, rimuove le cartelle di destinazione create e rimaste vuote.
 - L'annullamento non sovrascrive nulla: se il file spostato non esiste più o l'originale è occupato, viene segnalato e saltato.
 - Le eliminazioni dei duplicati non sono annullabili: un log con sole eliminazioni non offre "annulla"; se il log contiene anche spostamenti, questi tornano e l'esito avvisa che i file eliminati no.

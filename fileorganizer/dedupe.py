@@ -16,17 +16,17 @@ import os
 from collections import defaultdict
 from datetime import datetime
 from pathlib import Path
-from typing import Callable, Dict, List, Optional, Tuple
+from typing import Dict, List, Optional, Tuple
 
 from . import scanner
 from .dates import DateResolver
-from .hashing import HashCache
+from . import hashing
 from .formats import LIVE_PHOTO_EXTENSION
 from .models import (MODE_DUPLICATES, ROLE_MAIN, ROLE_SIDECAR, DateSource, DupAction, Plan,
                      PlanEntry)
 from .planner import _check_cancel, _group_files, finalize
 
-ProgressFn = Callable[[int, int, Path], None]
+from .progress import PHASE_COMPARE, PHASE_SCAN, PhaseTracker, ProgressFn
 
 Member = Tuple[Path, Optional[datetime], DateSource]
 
@@ -52,32 +52,66 @@ def build_dedupe_plan(source, dup_action: DupAction = DupAction.MOVE,
                       cancel_event=None) -> Plan:
     """Cerca i duplicati in `source` (tutto l'albero) e costruisce il piano.
 
-    Non modifica nulla sul disco. Ignorati: link simbolici, file vuoti, file non
+    Non modifica nulla sul disco, salvo la cache degli hash
+    (`.fileorganizer/hash_cache.sqlite3`). Ignorati: link simbolici, file vuoti, file non
     leggibili (segnalati in `plan.notes`). I `.mov` delle Live Photo partecipano al
     confronto come possibili originali, ma non vengono mai toccati da soli. Solo i file
-    con dimensione condivisa da almeno un altro vengono letti per calcolare l'hash.
+    con dimensione condivisa da almeno un altro vengono letti per calcolare l'hash
+    (regola condivisa con Riordina: `hashing.hash_shared_sizes`).
 
     Parametri:
         source: cartella da analizzare (anche destinazione di eventuali spostamenti).
         dup_action: `MOVE` (in `duplicati/`) o `DELETE` (eliminazione definitiva).
         resolver: `DateResolver` (iniettabile nei test); serve a scegliere l'originale.
-        hasher: callable `hasher(path) -> str` (default `HashCache`).
-        progress_cb: `cb(fatti, totale, percorso)` durante il calcolo degli hash.
+        hasher: callable `hasher(path) -> str` (default: `hashing.default_hasher`).
+        progress_cb: `cb(ProgressEvent)`; fasi 1/3 Scansione, 2/3 Hash, 3/3 Confronto
+            (data dei gruppi di duplicati e scelta dell'originale).
         cancel_event: `threading.Event`; se impostato solleva `PlanCancelled`.
     """
     source = Path(source)
     resolver = resolver or DateResolver()
-    hasher = hasher or HashCache()
+    own_hasher = hasher is None
+    hasher = hasher or hashing.default_hasher([source])
+    tracker = PhaseTracker(progress_cb, 3)
     plan = Plan(source_root=source, dest_root=source, dup_action=dup_action,
                 mode=MODE_DUPLICATES)
     dups_dir = source / scanner.DUPLICATES_DIR_NAME
+    try:
+        skipped_links, unreadable, has_sidecars = _find_duplicates(
+            plan, source, dups_dir, resolver, hasher, tracker, cancel_event)
+    finally:
+        flush = getattr(hasher, "flush", None)
+        if flush is not None:
+            flush()
+        if own_hasher and hasattr(hasher, "close"):
+            hasher.close()
+    if resolver.ffprobe_missing:
+        plan.notes.append("ffprobe non trovato: per i video si usano nome file e mtime "
+                          "(installare il pacchetto ffmpeg).")
+    if has_sidecars:
+        plan.notes.append("Con 'Elimina' i sidecar (.xmp, .aae, .mov abbinati) non vengono "
+                          "mai eliminati: restano dove sono.")
+    if skipped_links:
+        plan.notes.append(f"{skipped_links} link simbolici ignorati.")
+    if unreadable:
+        plan.notes.append(f"{unreadable} file non leggibili ignorati.")
+    plan.notes.extend(getattr(hasher, "notes", []))
+    finalize(plan)
+    tracker.finish()
+    return plan
 
+
+def _find_duplicates(plan, source, dups_dir, resolver, hasher, tracker, cancel_event):
+    """Scansione, hash dove serve e confronto: riempie `plan.entries`.
+    Restituisce (link simbolici ignorati, file non leggibili, ci sono sidecar).
+    """
+    tracker.start(PHASE_SCAN)
     found = scanner.scan(source, source, include_managed=True)
     _check_cancel(cancel_event)
     skipped_links = unreadable = 0
     sidecars_of: Dict[Path, List[Path]] = {}
     keeper_only: set = set()  # .mov di Live Photo: possibili originali, mai duplicati
-    by_size: Dict[int, List[Path]] = defaultdict(list)
+    items: List[Tuple[Path, int]] = []
     for main, sidecars in _group_files(found):
         _check_cancel(cancel_event)
         try:
@@ -91,7 +125,7 @@ def build_dedupe_plan(source, dup_action: DupAction = DupAction.MOVE,
         if size == 0:
             continue
         sidecars_of[main] = sidecars
-        by_size[size].append(main)
+        items.append((main, size))
         for side in sidecars:
             try:
                 side_size = side.stat().st_size
@@ -100,22 +134,19 @@ def build_dedupe_plan(source, dup_action: DupAction = DupAction.MOVE,
             if (side.suffix.lower() == LIVE_PHOTO_EXTENSION and not side.is_symlink()
                     and side_size > 0):
                 keeper_only.add(side)
-                by_size[side_size].append(side)
-
-    candidates = [(size, path) for size, paths in sorted(by_size.items())
-                  if len(paths) > 1 for path in paths]
+                items.append((side, side_size))
+    tracker.set_total(len(items))
+    tracker.advance(len(items))
+    digests, failed = hashing.hash_shared_sizes(items, hasher, tracker, cancel_event)
+    unreadable += len(failed)
+    sizes = dict(items)
     by_hash: Dict[str, List[Path]] = defaultdict(list)
-    sizes: Dict[Path, int] = {}
-    for done, (size, path) in enumerate(candidates, start=1):
-        _check_cancel(cancel_event)
-        try:
-            by_hash[hasher(path)].append(path)
-            sizes[path] = size
-        except OSError:
-            unreadable += 1
-        if progress_cb:
-            progress_cb(done, len(candidates), path)
-
+    for path in sorted(digests, key=str):
+        by_hash[digests[path]].append(path)
+    duplicate_groups = [sorted_paths for _d, sorted_paths in sorted(by_hash.items())
+                        if len(sorted_paths) > 1]
+    tracker.start(PHASE_COMPARE, total=sum(len(g) for g in duplicate_groups))
+    resolved = 0
     group_id = 0
     has_sidecars = False
     for digest in sorted(by_hash):
@@ -127,6 +158,8 @@ def build_dedupe_plan(source, dup_action: DupAction = DupAction.MOVE,
             _check_cancel(cancel_event)
             when, how = resolver.resolve(path)
             members.append((path, when, how))
+            resolved += 1
+            tracker.advance(resolved, path)
         members.sort(key=lambda m: _keeper_key(m, dups_dir))
         keeper = members[0][0]
         for path, when, how in members[1:]:
@@ -140,19 +173,7 @@ def build_dedupe_plan(source, dup_action: DupAction = DupAction.MOVE,
                 plan.entries.append(PlanEntry(side, ROLE_SIDECAR, group_id, when, how,
                                               is_duplicate=True, duplicate_of=keeper))
             group_id += 1
-
-    if resolver.ffprobe_missing:
-        plan.notes.append("ffprobe non trovato: per i video si usano nome file e mtime "
-                          "(installare il pacchetto ffmpeg).")
-    if has_sidecars:
-        plan.notes.append("Con 'Elimina' i sidecar (.xmp, .aae, .mov abbinati) non vengono "
-                          "mai eliminati: restano dove sono.")
-    if skipped_links:
-        plan.notes.append(f"{skipped_links} link simbolici ignorati.")
-    if unreadable:
-        plan.notes.append(f"{unreadable} file non leggibili ignorati.")
-    finalize(plan)
-    return plan
+    return skipped_links, unreadable, has_sidecars
 
 
 def _same_file(first: Path, second: Path) -> bool:

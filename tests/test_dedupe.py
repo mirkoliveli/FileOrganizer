@@ -227,9 +227,9 @@ def test_anteprima_etichette_e_riepilogo(tree):
     make_tree(tree, {"a/o.jpg": "S" * 1536, "b/d.jpg": "S" * 1536, "b/d.xmp": "x"})
     plan = build_dedupe_plan(tree, DupAction.DELETE, resolver=fake_resolver({"o.jpg": OLD}))
     rows = {r.entry.source.name: r for r in format_rows(plan)}
-    assert rows["d.jpg"].values[4] == "Elimina definitivamente" and "elimina" in rows["d.jpg"].tags
-    assert "Elimina definitivamente" in rows["d.jpg"].values[3]
-    assert rows["d.xmp"].values[4] == "Resta (sidecar non eliminato)"
+    assert rows["d.jpg"].values[6] == "Elimina definitivamente" and "elimina" in rows["d.jpg"].tags
+    assert "Elimina definitivamente" in rows["d.jpg"].values[5]
+    assert rows["d.xmp"].values[6] == "Resta (sidecar non eliminato)"
     assert summary_text(plan.summary()).endswith("Eliminati: 1 (spazio: 1.5 KB)")
     assert any("sidecar" in note for note in plan.notes)
 

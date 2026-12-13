@@ -33,7 +33,7 @@ Interfaccia grafica:
 
 1. Scegliere l'**Operazione**: *Riordina* (cartelle ANNO_MESE) oppure *Solo duplicati* (vedi sotto).
 2. Scegliere la cartella di origine (obbligatoria) e, in *Riordina*, la destinazione (vuota = stessa cartella di origine).
-3. **Anteprima**: tabella da -> a, fonte della data, duplicati, file senza data. È un passo obbligatorio: "Esegui" resta disabilitato finché non c'è un'anteprima.
+3. **Anteprima**: tabella con percorso e filename dell'originale, percorso e filename nuovi (colonne separate), fonte della data, duplicati, stato, file senza data. È un passo obbligatorio: "Esegui" resta disabilitato finché non c'è un'anteprima.
 4. Scegliere cosa fare dei duplicati (*Riordina*: sposta in `duplicati/` (predefinito) / salta / tieni entrambi / elimina definitivamente; *Solo duplicati*: sposta in `duplicati/` / elimina definitivamente); con il tasto destro su una riga si cambia per il singolo file.
 5. **Esegui** (con conferma). **Interrompi** ferma l'anteprima o l'operazione in corso: i file già spostati restano al nuovo posto e sono nel log.
 6. **Annulla ultima operazione** riporta i file ai percorsi originali.
@@ -77,8 +77,10 @@ Codici di uscita: 0 ok, 1 errori durante l'operazione, 2 uso errato.
 
 ## Log e annullamento
 
-Il log è in `<destinazione>/.fileorganizer/log_<data_ora>.json` (percorso originale e nuovo, fonte della data, hash, file eliminati con il loro originale, cartelle create e rimosse). L'annullamento non sovrascrive nulla: se il file spostato non esiste più o l'originale è occupato, lo segnala e lo salta.
+Il log è in `<destinazione>/.fileorganizer/log_<data_ora>.json` (percorso originale e nuovo, fonte della data, hash (vuoto per i file con dimensione unica: l'hash si calcola solo dove serve a trovare i duplicati), file eliminati con il loro originale, cartelle create e rimosse). L'annullamento non sovrascrive nulla: se il file spostato non esiste più o l'originale è occupato, lo segnala e lo salta.
 
+Cache degli hash: i giri successivi sullo stesso archivio sono molto più veloci grazie a `<cartella>/.fileorganizer/hash_cache.sqlite3` (percorsi relativi, vale finché dimensione e data di modifica non cambiano). Si può cancellare in sicurezza; se è illeggibile viene ignorata. Non è mai usata per la verifica prima di eliminare un duplicato.
+Avanzamento: l'anteprima mostra le fasi con nome (Scansione, Date, Hash, Confronto) con la barra che riparte a ogni fase; da riga di comando le stesse fasi vanno su stderr solo se è un terminale.
 Limiti: i duplicati eliminati non sono ripristinabili. I file spazzatura (`Thumbs.db`, ecc.) eliminati con le cartelle vuote sono solo registrati, non ripristinabili. Date fuori dall'intervallo 1971-2100 (es. epoca zero) sono ignorate.
 
 ## Icona e menu delle applicazioni

@@ -8,7 +8,7 @@ Ordina foto/video in `<dest>/YYYY_MM/YYYY_MM_DD.ext` dalla data di scatto. Spec:
 
 ## Struttura
 - `main.py`: vecchio script per estensione. NON modificare né rimuovere.
-- `fileorganizer/`: `formats`, `models`, `scanner`, `fsutil`, `dates`, `hashing`, `planner`, `dedupe`, `executor`, `journal`, `undo`, `viewmodel`, `cli`, `gui`, `__main__`.
+- `fileorganizer/`: `formats`, `models`, `scanner`, `fsutil`, `dates`, `progress`, `hashing`, `hashstore`, `planner`, `dedupe`, `executor`, `journal`, `undo`, `viewmodel`, `cli`, `gui`, `__main__`.
 - `tests/`: pytest (nucleo, CLI, viewmodel/import GUI).
 
 ## Comandi
@@ -18,14 +18,16 @@ Ordina foto/video in `<dest>/YYYY_MM/YYYY_MM_DD.ext` dalla data di scatto. Spec:
 ## Dati chiave
 - Piano: `Plan` / `PlanEntry` (gruppo = principale + sidecar, `group_id`). `finalize(plan)` assegna i target ed è rieseguibile.
 - Log JSON `version 1` in `<dest>/.fileorganizer/log_<YYYYMMDD_HHMMSS>.json` (schema in `docs/wiki/architecture.md`).
-- Cancel: `threading.Event` controllato prima di ogni gruppo; file già spostati restano e sono nel log (`status: cancelled`).
+- Cancel: `threading.Event` controllato prima di ogni gruppo (e, nell'anteprima, a ogni blocco da 1 MiB durante l'hash); file già spostati restano e sono nel log (`status: cancelled`).
 
 ## Decisioni
 - `exifread` (non Pillow): puro Python, legge RAW/TIFF; HEIC non garantito (ripiega su nome/mtime).
-- Duplicati: default `move` (in `duplicati/`); hash SHA-256 dei file principali.
+- Duplicati: default `move` (in `duplicati/`); hash SHA-256 solo dove serve (`hashing.hash_shared_sizes`: dimensione condivisa con un altro candidato); `moves[].hash` può essere null.
 - Modalità "solo duplicati" (`dedupe.py`, `Plan.mode`): analizza tutto l'albero, originale = fuori da `duplicati/` > data più vecchia > nome più corto; azioni sposta/elimina; l'eliminazione ricontrolla byte per byte (`executor._delete_verified`) e non è annullabile.
 - Ogni operazione (riordino e solo duplicati) scansiona TUTTO l'albero (`scan(..., include_managed=True)`); i file già al posto sono `IN_PLACE`. Originale in riordino: `planner._keeper_key` (non in `duplicati/`, meglio già ordinato, poi percorso).
 - "Elimina" duplicati disponibile in entrambe le operazioni; in riordino viene dopo gli spostamenti e l'originale si cerca col nuovo percorso (`moved_to`).
+- Cache hash SQLite in `<radice>/.fileorganizer/hash_cache.sqlite3` (percorsi relativi, per radice, a lotti, errori ignorati con avviso); mai usata da `_delete_verified`. Nessun hash in parallelo (dischi meccanici).
+- Avanzamento: `progress.ProgressEvent` + `PhaseTracker`, una callback per anteprime, esecuzione e undo; fasi con nome, hash a byte; testi in `viewmodel`; CLI su stderr solo se tty.
 - Icona: `fileorganizer/assets/` (SVG + PNG); lanciatore: `packaging/install-launcher.sh`.
 - Collisioni di nome confrontate con `casefold()` (exFAT/FAT/NTFS non distinguono maiuscole).
 - Anni validi 1971-2100.

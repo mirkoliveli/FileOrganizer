@@ -37,13 +37,19 @@ def test_anteprima_righe_colonne_tag_e_stati(tree):
     plan = build_plan(tree, resolver=fake_resolver({"o.jpg": DAY, "d.jpg": DAY}),
                       dup_action=DupAction.SKIP)
     rows = {r.entry.source.name: r for r in format_rows(plan)}
-    assert len(COLUMNS) == 5 and all(len(r.values) == 5 for r in rows.values())
-    assert rows["o.jpg"].values[1] == str(tree / "2023_04/2023_04_15.jpg")
-    assert rows["o.jpg"].values[2] == "EXIF" and rows["o.jpg"].values[4] == "Sposta"
-    assert "dup" in rows["d.jpg"].tags and "Salta" in rows["d.jpg"].values[3]
-    assert rows["d.jpg"].values[1] == "-" and rows["d.jpg"].values[4] == "Salta (duplicato)"
-    assert "senzadata" in rows["n.jpg"].tags and rows["n.jpg"].values[2] == "Nessuna"
-    assert rows["n.xmp"].values[4] == "Sposta (sidecar)"
+    assert COLUMNS == ("Percorso originale", "Filename originale", "Percorso nuovo",
+                       "Filename nuovo", "Fonte data", "Duplicato", "Stato")
+    assert all(len(r.values) == len(COLUMNS) for r in rows.values())
+    # percorso e filename sono colonne separate, sia per l'originale sia per il nuovo
+    assert rows["o.jpg"].values[:4] == (str(tree / "a"), "o.jpg",
+                                       str(tree / "2023_04"), "2023_04_15.jpg")
+    assert rows["o.jpg"].values[4] == "EXIF" and rows["o.jpg"].values[6] == "Sposta"
+    assert "dup" in rows["d.jpg"].tags and "Salta" in rows["d.jpg"].values[5]
+    assert rows["d.jpg"].values[:4] == (str(tree / "b"), "d.jpg", "-", "-")   # niente nuovo percorso
+    assert rows["d.jpg"].values[6] == "Salta (duplicato)"
+    assert "senzadata" in rows["n.jpg"].tags and rows["n.jpg"].values[4] == "Nessuna"
+    assert rows["n.xmp"].values[6] == "Sposta (sidecar)"
+    assert rows["n.xmp"].values[:2] == (str(tree / "c"), "n.xmp")
 
 
 def test_anteprima_segue_l_azione_globale_sui_duplicati(tree):
@@ -51,7 +57,8 @@ def test_anteprima_segue_l_azione_globale_sui_duplicati(tree):
     plan = build_plan(tree, resolver=fake_resolver({"o.jpg": DAY, "d.jpg": DAY}))
     set_global_action(plan, DupAction.MOVE)
     row = [r for r in format_rows(plan) if r.entry.source.name == "d.jpg"][0]
-    assert row.values[4] == "Sposta in duplicati" and "Sposta in duplicati" in row.values[3]
+    assert row.values[6] == "Sposta in duplicati" and "Sposta in duplicati" in row.values[5]
+    assert row.values[2:4] == (str(tree / "duplicati"), "d.jpg")
 
 
 def test_testo_riepilogo():

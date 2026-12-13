@@ -11,7 +11,9 @@ from pathlib import Path
 
 import pytest
 
+from fileorganizer import hashing
 from fileorganizer.dates import DateResolver
+from fileorganizer.hashing import HashCache
 
 
 def make_tree(root: Path, spec: dict) -> None:
@@ -80,3 +82,11 @@ def tree(tmp_path):
 
 
 D = datetime  # abbreviazione per i test
+
+
+@pytest.fixture(autouse=True)
+def _hasher_senza_cache_su_disco(request, monkeypatch):
+    """Isola i test: l'hasher predefinito usa solo la memoria (nessun `.fileorganizer`
+    creato dalla cache). I test con il marker `real_cache` usano la cache vera."""
+    if request.node.get_closest_marker("real_cache") is None:
+        monkeypatch.setattr(hashing, "default_hasher", lambda roots: HashCache())

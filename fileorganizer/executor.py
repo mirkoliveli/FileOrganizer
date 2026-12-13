@@ -1,4 +1,6 @@
 """Esecuzione del piano: sposta o elimina i file, scrive il log, rimuove le cartelle vuote.
+Nel log `moves[].hash` può essere null: l'hash è calcolato solo per i file che
+condividono la dimensione con altri (serve a trovare i duplicati, non all'annullamento).
 
 Le eliminazioni (azione "elimina" dei duplicati, in riordino e in "solo duplicati")
 vengono dopo gli spostamenti e passano da `_delete_verified`: un secondo controllo byte
@@ -21,9 +23,9 @@ from typing import Callable, List, Optional
 from . import journal
 from .fsutil import remove_empty_tree
 from .models import MODE_DUPLICATES, ExecResult, EntryStatus, Plan, PlanEntry
+from .progress import PHASE_DELETE, PHASE_MOVE, PhaseTracker, ProgressFn
 from .scanner import LOG_DIR_NAME, is_managed_dir
 
-ProgressFn = Callable[[int, int, Path], None]
 LOG_EVERY = 50  # riscrittura periodica del log (sicurezza in caso di crash)
 
 
@@ -164,7 +166,8 @@ def execute(plan: Plan, *, dry_run: bool = False,
     Parametri:
         plan: piano già costruito (e confermato dall'utente).
         dry_run: se True non tocca il disco (niente spostamenti, log o cartelle).
-        progress_cb: `cb(fatti, totale, percorso)` dopo ogni file spostato.
+        progress_cb: `cb(ProgressEvent)`: fase "Spostamento" (file) e/o "Verifica ed
+            eliminazione" (gruppi); solo le fasi con lavoro; la barra riparte a ogni fase.
         cancel_event: `threading.Event` impostato per interrompere.
         now: sorgente dell'ora (iniettabile nei test).
         log_every: ogni quanti spostamenti riscrivere il log.
@@ -174,7 +177,8 @@ def execute(plan: Plan, *, dry_run: bool = False,
                if e.status not in (EntryStatus.MOVE, EntryStatus.DELETE)]
     move_groups = [g for g in plan.groups() if g[0].status is EntryStatus.MOVE and g[0].target]
     delete_groups = [g for g in plan.groups() if g[0].status is EntryStatus.DELETE]
-    total = sum(len(g) for g in move_groups) + len(delete_groups)
+    tracker = PhaseTracker(progress_cb, bool(move_groups) + bool(delete_groups))
+    move_total = sum(len(g) for g in move_groups)
     result = ExecResult(dry_run=dry_run, skipped=[_skipped_record(e) for e in skipped])
     if dry_run:
         result.moved = sum(len(g) for g in move_groups)
@@ -194,6 +198,8 @@ def execute(plan: Plan, *, dry_run: bool = False,
     done = 0
     aborted = False
     try:
+        if move_groups:
+            tracker.start(PHASE_MOVE, total=move_total)
         for group in move_groups:
             if cancel_event is not None and cancel_event.is_set():
                 result.cancelled = True
@@ -203,11 +209,13 @@ def execute(plan: Plan, *, dry_run: bool = False,
             done += len(group)
             if (len(data["moves"]) + len(data["deleted"])) // log_every != before // log_every:
                 journal.write_log(log_path, data)
-            if progress_cb:
-                progress_cb(done, total, group[0].source)
+            tracker.advance(done, group[0].source)
 
         doomed = {str(g[0].source) for g in delete_groups}
         moved_to = {m["original"]: m["new"] for m in data["moves"]}
+        if delete_groups and not result.cancelled:
+            done = 0
+            tracker.start(PHASE_DELETE, total=len(delete_groups))
         for group in delete_groups:
             if result.cancelled or aborted:
                 break
@@ -219,8 +227,7 @@ def execute(plan: Plan, *, dry_run: bool = False,
             done += 1
             if (len(data["moves"]) + len(data["deleted"])) // log_every != before // log_every:
                 journal.write_log(log_path, data)
-            if progress_cb:
-                progress_cb(done, total, group[0].source)
+            tracker.advance(done, group[0].source)
     except BaseException:
         # Se qualcosa va storto a metà, quello che è già successo finisce comunque nel log.
         journal.write_log(log_path, data)

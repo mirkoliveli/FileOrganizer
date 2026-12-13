@@ -90,8 +90,9 @@ def test_mai_sovrascrivere_target_comparso_dopo_il_piano(tree):
 def test_progress_callback_chiamata_per_ogni_gruppo(tree):
     calls = []
     run(tree, {"a.jpg": "1", "b.jpg": "2", "b.xmp": "x"}, {"a.jpg": DAY, "b.jpg": D(2023, 5, 1, 0, 0, 1)},
-        progress_cb=lambda done, total, path: calls.append((done, total)))
-    assert calls == [(1, 3), (3, 3)]
+        progress_cb=calls.append)
+    assert [(e.phase, e.phase_index, e.phase_count) for e in calls] == [("Spostamento", 1, 1)] * 3
+    assert [(e.done, e.total) for e in calls] == [(0, 3), (1, 3), (3, 3)]  # il primo è l'inizio fase
 
 
 def test_cancel_ferma_tra_i_gruppi_senza_dividerli_e_registra_nel_log(tree):
@@ -100,7 +101,7 @@ def test_cancel_ferma_tra_i_gruppi_senza_dividerli_e_registra_nel_log(tree):
     plan = build_plan(tree, resolver=fake_resolver(dates))
     cancel = threading.Event()
     result = execute(plan, cancel_event=cancel, now=FIXED_NOW,
-                     progress_cb=lambda done, total, path: cancel.set() if done >= 2 else None)
+                     progress_cb=lambda e: cancel.set() if e.done >= 2 else None)
     assert result.cancelled is True
     assert (tree / "2023_01/2023_01_01.jpg").exists() and (tree / "2023_01/2023_01_01.xmp").exists()
     assert (tree / "b.jpg").exists() and (tree / "c.jpg").exists()   # rimasti
@@ -148,7 +149,9 @@ def test_log_periodico_durante_l_esecuzione(tree):
     plan = build_plan(tree, resolver=fake_resolver(dates))
     seen = []
 
-    def watch(done, total, path):
+    def watch(event):
+        if event.done == 0:  # evento di inizio fase
+            return
         log = journal.read_log(next(journal.log_dir(tree).glob("log_*.json")))
         seen.append((log["status"], len(log["moves"])))
     execute(plan, progress_cb=watch, log_every=1)
