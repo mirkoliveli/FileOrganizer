@@ -1,6 +1,6 @@
 # Stato corrente
 
-Versione 1 implementata: nucleo, CLI, GUI, test, modalità "solo duplicati". Ultimo aggiornamento: 2026-12-13.
+Versione 1 implementata: nucleo, CLI, GUI, test, modalità "solo duplicati". Ultimo aggiornamento: 2026-12-13 (backlog riorganizzato).
 
 ## Verificato
 - `.venv/bin/pytest -q`: 140 test passati su WSL (vedi `.agents/tasks/impl/results.md` per la v1).
@@ -32,12 +32,39 @@ Versione 1 implementata: nucleo, CLI, GUI, test, modalità "solo duplicati". Ult
 - [x] Riepilogo finale (spostati, saltati, duplicati, senza data, errori).
 - [x] I thread non toccano i widget (solo coda messaggi).
 
-## Prossimi passi
-- Eseguire `packaging/install-launcher.sh` su MX Linux per l'icona nel menu e controllare che compaia.
-- Gestire file uguali ma di risoluzioni diverse: oggi i duplicati sono solo identici al byte (SHA-256). Serve un confronto per somiglianza (hash percettivo, es. Pillow + imagehash) come opzione separata, con soglia regolabile, anteprima affiancata e solo segnalazione (nessuno spostamento automatico). Da decidere: quale tenere (es. la risoluzione maggiore) e dipendenze accettate. Video esclusi.
-- Prova manuale della GUI su MX Linux e correzioni.
-- Eventuale supporto HEIC (EXIF) se i file reali non vengono letti.
+## Prossimi passi (backlog, in ordine di priorità)
 
+### Prestazioni
+- **Cache degli hash su disco (SQLite).** Ogni operazione ricontrolla tutto, e sull'archivio reale (4081 file, 8,8 GB, USB) l'hash costa ~250 s in Riordina e ~52 s in Solo duplicati: con la cache i giri successivi scendono a pochi secondi. Scelta: SQLite (`sqlite3` della libreria standard, nessuna dipendenza, transazioni, ricerche puntuali su indice). Scartati: DuckDB (pensato per analisi su colonne, dipendenza pesante, poco adatto a molte letture/scritture singole) e Polars + CSV (nessun indice né transazioni, riscrittura dell'intero file a ogni aggiornamento).
+  - Chiave: percorso (relativo alla radice), dimensione, `mtime_ns`; se uno cambia l'hash si ricalcola. Si innesta in `HashCache` (stessa interfaccia `hasher(path)`), scrittura a lotti.
+  - Da decidere: dove tenerla. Proposta `<radice>/.fileorganizer/hash_cache.sqlite3`: viaggia con il disco USB e funziona anche se cambia il punto di mount (percorsi relativi). Alternativa `~/.cache/fileorganizer/`.
+  - Regola di sicurezza: la cache **non** viene mai usata per la verifica prima dell'eliminazione (resta il confronto byte per byte); se il database è illeggibile o corrotto si ignora e si ricalcola.
+- **Hash solo dove serve in Riordina.** Oggi calcola l'hash di tutti i file principali; basterebbe farlo solo per quelli che condividono la dimensione con un altro (come in Solo duplicati). Attenzione: `PlanEntry.hash` finisce nel log per ogni spostamento, quindi va calcolato in modo pigro solo quando serve.
+
+### Avanzamento e anteprima
+- **Avanzamento più chiaro.** Causa dell'attesa muta: la barra copre solo la fase "date/raggruppamento"; poi parte il calcolo degli hash (la parte più lunga) senza alcun avanzamento, e la barra resta piena senza dire cosa succede. Servono fasi con nome ("Scansione", "Date", "Hash", "Confronto"), una barra per ogni fase con contatore e, se possibile, una stima del tempo residuo. Vale per anteprima ed esecuzione.
+- **Filtro e log meno rumorosi.** I file "Già a posto" (4081 nel tuo archivio) riempiono la tabella e finiscono tutti in `skipped` nel log. Proposta: casella "Nascondi già a posto" nella tabella e non registrare nel log le voci `in_place` (tenere solo duplicati saltati, sidecar lasciati, errori).
+- **Anteprima grafica dei duplicati.** Miniature affiancate dell'originale e della copia (dimensione, data, percorso) prima di spostare o eliminare. Tkinter legge PNG/GIF ma non JPEG: serve una dipendenza per le miniature (Pillow) oppure `ffmpeg` già richiesto; da decidere insieme al confronto per somiglianza.
+
+### Sicurezza
+- **Quarantena opzionale** (`.fileorganizer/quarantena/`, svuotamento manuale) come alternativa all'eliminazione definitiva: renderebbe annullabili anche le eliminazioni. La cancellazione vera resta disponibile.
+- **Controlli prima di eseguire:** spazio libero, destinazione scrivibile, disco rimosso a metà operazione.
+- **Annullare un log specifico** da un elenco delle operazioni, non solo l'ultima.
+
+### Funzioni nuove
+- **File uguali ma di risoluzioni diverse:** oggi i duplicati sono solo identici al byte (SHA-256). Serve un confronto per somiglianza (hash percettivo, es. Pillow + imagehash) come opzione separata, con soglia regolabile, anteprima affiancata e solo segnalazione (nessuno spostamento automatico). Da decidere: quale tenere (es. la risoluzione maggiore) e dipendenze accettate. Video esclusi.
+- **Altre fonti di data:** nomi tipici di WhatsApp e screenshot, JSON di Google Takeout, fuso orario; supporto HEIC (EXIF) se i file reali non vengono letti.
+- **Modalità "copia"** oltre a "sposta", utile con destinazione su un altro disco, con verifica dell'hash dopo la copia.
+
+### Qualità e distribuzione
+- **`pyproject.toml` con un comando `fileorganizer`.** Senza argomenti apre la GUI (come oggi `python -m fileorganizer`), con argomenti usa la CLI. Installabile con pip nel venv. (Interpretazione da confermare: "salvo che lanci la GUI".)
+- **Test su un filesystem che non distingue maiuscole e minuscole** (exFAT/FAT/NTFS), per non ripetere il bug `.JPG`/`.jpg`: immagine loop-mount o filesystem FAT di prova, oppure un livello di astrazione che simuli il comportamento nei test.
+- **CI su GitHub:** pytest, ruff e un test della GUI sotto `xvfb`.
+- **Ricordare cartelle e opzioni scelte** in un piccolo file di configurazione.
+
+### Da verificare a mano
+- Eseguire `packaging/install-launcher.sh` su MX Linux per l'icona nel menu e controllare che compaia.
+- Prova manuale della GUI su MX Linux e correzioni.
 
 ## Corretto
 - Collisioni di nome che differiscono solo per maiuscole/minuscole (`.JPG` vs `.jpg`) su exFAT/FAT/NTFS: 84 errori "destinazione già esistente" nel log 20261213_113841 (nessun file perso, restano al loro posto). `planner._reserve` ora confronta i percorsi con `casefold()`; test di regressione in `tests/test_planner.py`.

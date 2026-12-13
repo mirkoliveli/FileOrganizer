@@ -25,3 +25,5 @@ htmlcov/
 .idea/
 .DS_Store
 Thumbs.db
+
+log_da_analizzare/*
