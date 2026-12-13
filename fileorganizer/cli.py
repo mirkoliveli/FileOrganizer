@@ -97,7 +97,12 @@ class TtyProgress:
 
 
 def _print_preview(plan, out) -> None:
-    """Stampa la tabella dell'anteprima: percorso e filename (originale, nuovo), fonte, duplicato, stato."""
+    """Stampa la tabella dell'anteprima: percorso e filename (originale, nuovo), fonte, duplicato, stato.
+
+    I percorsi sono relativi: gli originali all'origine, i nuovi alla destinazione.
+    """
+    print(f"Origine: {plan.source_root}", file=out)
+    print(f"Destinazione: {plan.dest_root}", file=out)
     print(" | ".join(COLUMNS), file=out)
     for row in format_rows(plan):
         print(" | ".join(row.values), file=out)

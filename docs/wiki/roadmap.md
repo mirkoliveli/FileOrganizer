@@ -39,3 +39,4 @@ Consegnati nucleo, CLI, GUI e test. Decisioni:
 
 ## 2026-12-13 (3): anteprima a 7 colonne
 - **Percorso e filename in colonne separate** (richiesta dell'utente): "Percorso originale", "Filename originale", "Percorso nuovo", "Filename nuovo", poi "Fonte data", "Duplicato", "Stato". Dove non c'è un nuovo percorso (duplicati saltati, file da eliminare) le due colonne "nuovo" mostrano "-". La finestra parte a 1300 px, i percorsi si allargano con la finestra, le altre colonne restano fisse; aggiunta la barra di scorrimento orizzontale. Vale per GUI e anteprima CLI (`" | "` come separatore).
+- **Percorsi relativi nell'anteprima** (richiesta dell'utente): gli originali sono relativi alla cartella di origine, i nuovi alla destinazione (`.` = la radice); anche l'originale citato nella colonna "Duplicato" è relativo; un percorso fuori da origine e destinazione resta assoluto. La CLI stampa prima `Origine:` e `Destinazione:`. Funzione `viewmodel.relative_path`.

@@ -65,8 +65,25 @@ def status_label(entry: PlanEntry) -> str:
     return "Sposta" if entry.role == ROLE_MAIN else "Sposta (sidecar)"
 
 
+def relative_path(path, *roots) -> str:
+    """Percorso relativo alla prima radice che lo contiene (`.` se è la radice stessa).
+
+    Se nessuna radice lo contiene (es. un originale fuori da origine e destinazione)
+    resta assoluto.
+    """
+    for root in roots:
+        try:
+            return str(path.relative_to(root))
+        except ValueError:
+            continue
+    return str(path)
+
+
 def format_rows(plan: Plan) -> List[Row]:
     """Una riga per ogni voce del piano; le colonne sono quelle di `COLUMNS`.
+
+    I percorsi sono relativi: gli originali alla cartella di origine, i nuovi alla
+    destinazione (`.` = la cartella stessa).
 
     Tag: `dup` per i duplicati, `senzadata` per i file senza data, `elimina` per i file
     che verranno eliminati.
@@ -83,11 +100,12 @@ def format_rows(plan: Plan) -> List[Row]:
         dup_text = ""
         if entry.is_duplicate:
             action = effective_action(_main_of(plan, entry), plan)
-            dup_text = f"Sì, di {entry.duplicate_of} ({ACTION_LABELS[action]})"
+            original = relative_path(entry.duplicate_of, plan.source_root, plan.dest_root)
+            dup_text = f"Sì, di {original} ({ACTION_LABELS[action]})"
         values = (
-            str(entry.source.parent),
+            relative_path(entry.source.parent, plan.source_root),
             entry.source.name,
-            str(entry.target.parent) if entry.target else "-",
+            relative_path(entry.target.parent, plan.dest_root) if entry.target else "-",
             entry.target.name if entry.target else "-",
             SOURCE_LABELS[entry.date_source],
             dup_text,

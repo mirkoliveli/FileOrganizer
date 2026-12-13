@@ -135,8 +135,8 @@ class App:
         frame.rowconfigure(0, weight=1)
         self.tree = ttk.Treeview(frame, columns=COLUMNS, show="headings", selectmode="browse")
         # Percorsi e filename si allargano con la finestra; le altre colonne restano fisse.
-        layout = ((240, True), (150, True), (240, True), (150, True),
-                  (95, False), (190, False), (150, False))
+        layout = ((170, True), (150, True), (170, True), (150, True),
+                  (100, False), (320, False), (150, False))
         for name, (width, stretch) in zip(COLUMNS, layout):
             self.tree.heading(name, text=name)
             self.tree.column(name, width=width, anchor="w", stretch=stretch)

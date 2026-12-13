@@ -33,7 +33,7 @@ Interfaccia grafica:
 
 1. Scegliere l'**Operazione**: *Riordina* (cartelle ANNO_MESE) oppure *Solo duplicati* (vedi sotto).
 2. Scegliere la cartella di origine (obbligatoria) e, in *Riordina*, la destinazione (vuota = stessa cartella di origine).
-3. **Anteprima**: tabella con percorso e filename dell'originale, percorso e filename nuovi (colonne separate), fonte della data, duplicati, stato, file senza data. È un passo obbligatorio: "Esegui" resta disabilitato finché non c'è un'anteprima.
+3. **Anteprima**: tabella con percorso e filename dell'originale, percorso e filename nuovi (colonne separate, percorsi relativi: gli originali alla cartella di origine, i nuovi alla destinazione, `.` = la cartella stessa), fonte della data, duplicati, stato, file senza data. È un passo obbligatorio: "Esegui" resta disabilitato finché non c'è un'anteprima.
 4. Scegliere cosa fare dei duplicati (*Riordina*: sposta in `duplicati/` (predefinito) / salta / tieni entrambi / elimina definitivamente; *Solo duplicati*: sposta in `duplicati/` / elimina definitivamente); con il tasto destro su una riga si cambia per il singolo file.
 5. **Esegui** (con conferma). **Interrompi** ferma l'anteprima o l'operazione in corso: i file già spostati restano al nuovo posto e sono nel log.
 6. **Annulla ultima operazione** riporta i file ai percorsi originali.

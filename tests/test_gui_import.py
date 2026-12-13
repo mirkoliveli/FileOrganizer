@@ -41,15 +41,15 @@ def test_anteprima_righe_colonne_tag_e_stati(tree):
                        "Filename nuovo", "Fonte data", "Duplicato", "Stato")
     assert all(len(r.values) == len(COLUMNS) for r in rows.values())
     # percorso e filename sono colonne separate, sia per l'originale sia per il nuovo
-    assert rows["o.jpg"].values[:4] == (str(tree / "a"), "o.jpg",
-                                       str(tree / "2023_04"), "2023_04_15.jpg")
+    assert rows["o.jpg"].values[:4] == ("a", "o.jpg", "2023_04", "2023_04_15.jpg")   # relativi
     assert rows["o.jpg"].values[4] == "EXIF" and rows["o.jpg"].values[6] == "Sposta"
     assert "dup" in rows["d.jpg"].tags and "Salta" in rows["d.jpg"].values[5]
-    assert rows["d.jpg"].values[:4] == (str(tree / "b"), "d.jpg", "-", "-")   # niente nuovo percorso
+    assert rows["d.jpg"].values[:4] == ("b", "d.jpg", "-", "-")                # niente nuovo percorso
+    assert rows["d.jpg"].values[5] == "Sì, di a/o.jpg (Salta)"                 # anche l'originale è relativo
     assert rows["d.jpg"].values[6] == "Salta (duplicato)"
     assert "senzadata" in rows["n.jpg"].tags and rows["n.jpg"].values[4] == "Nessuna"
     assert rows["n.xmp"].values[6] == "Sposta (sidecar)"
-    assert rows["n.xmp"].values[:2] == (str(tree / "c"), "n.xmp")
+    assert rows["n.xmp"].values[:2] == ("c", "n.xmp")
 
 
 def test_anteprima_segue_l_azione_globale_sui_duplicati(tree):
@@ -58,7 +58,7 @@ def test_anteprima_segue_l_azione_globale_sui_duplicati(tree):
     set_global_action(plan, DupAction.MOVE)
     row = [r for r in format_rows(plan) if r.entry.source.name == "d.jpg"][0]
     assert row.values[6] == "Sposta in duplicati" and "Sposta in duplicati" in row.values[5]
-    assert row.values[2:4] == (str(tree / "duplicati"), "d.jpg")
+    assert row.values[2:4] == ("duplicati", "d.jpg")
 
 
 def test_testo_riepilogo():
@@ -71,3 +71,16 @@ def test_icona_presente_in_tutte_le_dimensioni():
     assert [p.name for p in paths] == [f"icon_{s}.png" for s in gui.ICON_SIZES]
     assert all(p.read_bytes()[:8] == b"\x89PNG\r\n\x1a\n" for p in paths)
     assert (gui.ASSETS_DIR / "icon.svg").is_file()
+
+
+def test_percorsi_relativi_radice_destinazione_separata_e_fuori_radice(tree, tmp_path):
+    from fileorganizer.viewmodel import relative_path
+    make_tree(tree, {"top.jpg": "1", "a/b/deep.jpg": "2"})
+    out = tmp_path / "out"
+    plan = build_plan(tree, out, resolver=fake_resolver({"top.jpg": DAY, "deep.jpg": DAY}))
+    rows = {r.entry.source.name: r for r in format_rows(plan)}
+    assert rows["top.jpg"].values[:2] == (".", "top.jpg")                 # file nella radice: "."
+    assert rows["deep.jpg"].values[0] == "a/b"
+    assert rows["top.jpg"].values[2] == "2023_04"                          # relativo alla destinazione
+    assert relative_path(tmp_path / "altrove" / "x", tree, out) == str(tmp_path / "altrove" / "x")
+    assert relative_path(out, out) == "."

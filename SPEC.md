@@ -58,7 +58,7 @@ Menu **Operazione**: *Riordina* (flusso sopra) oppure *Solo duplicati*, che cerc
 1. Selezione cartella origine (obbligatoria) e destinazione (opzionale).
 2. Scansione ricorsiva di TUTTA la cartella di origine (anche `YYYY_MM`, `senza_data`, `duplicati`) e calcolo del piano: ogni azione ricontrolla tutto; i file già al posto sono "Già a posto".
 2b. L'anteprima mostra fasi con nome (Riordina: 1/4 Scansione, 2/4 Date, 3/4 Hash, 4/4 Confronto; Solo duplicati: 1/3 Scansione, 2/3 Hash, 3/3 Confronto), barra che riparte a ogni fase; nell'hash avanza a byte con file, GB, MB/s e tempo residuo. **Interrompi** agisce a ogni blocco da 1 MiB.
-3. **Anteprima obbligatoria**: tabella con 7 colonne (percorso originale, filename originale, percorso nuovo, filename nuovo, fonte della data, duplicato, stato), duplicati, senza data. Nessuno spostamento senza conferma.
+3. **Anteprima obbligatoria**: tabella con 7 colonne (percorso originale, filename originale, percorso nuovo, filename nuovo, fonte della data, duplicato, stato) con percorsi relativi (originali all'origine, nuovi alla destinazione), duplicati, senza data. Nessuno spostamento senza conferma.
 4. Esecuzione con barra di avanzamento a fasi (Spostamento, Verifica ed eliminazione) e pulsante **Interrompi** (attivo anche durante l'anteprima; in esecuzione i file già spostati restano al nuovo posto e sono registrati nel log).
 5. Rimozione delle cartelle rimaste vuote (ignorando `Thumbs.db`, `.DS_Store` e simili). Mai rimuovere la radice di origine né le cartelle `YYYY_MM` / `senza_data` / `duplicati`.
 6. Riepilogo finale: spostati, saltati, duplicati, senza data, errori.

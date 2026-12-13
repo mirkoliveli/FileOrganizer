@@ -37,8 +37,9 @@ def test_dry_run_stampa_anteprima_e_non_sposta_nulla(tree, monkeypatch):
     before = snapshot(tree, ignore=())
     code, out, err = call(["organize", str(tree), "--dry-run"], monkeypatch)
     assert code == 0 and "Dry-run" in out
-    assert f"{tree / 'x'} | a.jpg | {tree / '2023_04'} | 2023_04_15.jpg" in out   # 4 colonne separate
-    assert out.splitlines()[1].startswith("Percorso originale | Filename originale |")
+    assert "x | a.jpg | 2023_04 | 2023_04_15.jpg" in out                       # 4 colonne, percorsi relativi
+    assert f"Origine: {tree}" in out and f"Destinazione: {tree}" in out
+    assert any(l.startswith("Percorso originale | Filename originale |") for l in out.splitlines())
     assert snapshot(tree, ignore=()) == before and not (tree / ".fileorganizer").exists()
 
 
