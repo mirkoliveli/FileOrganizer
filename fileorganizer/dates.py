@@ -10,18 +10,22 @@ import json
 import logging
 import re
 import subprocess
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
-from typing import Callable, Optional, Tuple
+from typing import Callable, NamedTuple, Optional, Tuple
 
 import exifread
 
 from .formats import is_photo, is_video
 from .models import DateSource
 
-# Intervallo di anni accettato: scarta date vuote/epoca zero (1970) e valori assurdi.
+# Limite inferiore accettato: scarta date vuote/epoca zero (1970). Il limite superiore è
+# l'orologio (ora + tolleranza): nessuna fonte può dare una data nel futuro.
 MIN_YEAR = 1971
-MAX_YEAR = 2100
+FUTURE_TOLERANCE = timedelta(days=1)
+# Le singole fonti scartano solo il non plausibile in assoluto; il resto (futuro,
+# intervallo scelto dall'utente) lo decide `DateResolver`, che così può registrarlo.
+SOURCE_MIN_YEAR = 1900
 
 EXIF_TAGS = ("EXIF DateTimeOriginal", "EXIF DateTimeDigitized")
 
@@ -38,9 +42,39 @@ logging.getLogger("exifread").setLevel(logging.CRITICAL)
 DateFn = Callable[[Path], Optional[datetime]]
 
 
-def is_valid_date(value: Optional[datetime]) -> bool:
-    """True se la data è presente e dentro l'intervallo accettato."""
-    return value is not None and MIN_YEAR <= value.year <= MAX_YEAR
+def is_valid_date(value: Optional[datetime], now: Optional[datetime] = None) -> bool:
+    """True se la data è presente, dal 1971 in poi e non nel futuro (oltre `now` + 1 giorno)."""
+    if value is None or value.year < MIN_YEAR:
+        return False
+    return value <= (now or datetime.now()) + FUTURE_TOLERANCE
+
+
+def _parsed(value: Optional[datetime]) -> bool:
+    """True se la fonte ha prodotto una data non assurda (il resto lo valuta il resolver)."""
+    return value is not None and value.year >= SOURCE_MIN_YEAR
+
+
+def parse_year_interval(min_text, max_text) -> Tuple[Optional[int], Optional[int]]:
+    """Converte i due anni (testo, vuoto = nessun limite) in (min, max).
+
+    Solleva `ValueError` con un messaggio chiaro se non sono interi (1..9999) o se min > max.
+    """
+    def one(label: str, text) -> Optional[int]:
+        text = "" if text is None else str(text).strip()
+        if not text:
+            return None
+        try:
+            year = int(text)
+        except ValueError:
+            raise ValueError(f"{label} non valido: '{text}' non è un anno intero.") from None
+        if not 1 <= year <= 9999:
+            raise ValueError(f"{label} non valido: {year} è fuori da 1-9999.")
+        return year
+
+    low, high = one("Anno minimo", min_text), one("Anno massimo", max_text)
+    if low is not None and high is not None and low > high:
+        raise ValueError(f"Intervallo non valido: l'anno minimo ({low}) supera il massimo ({high}).")
+    return low, high
 
 
 def _parse_exif_value(text: str) -> Optional[datetime]:
@@ -64,7 +98,7 @@ def exif_date(path: Path) -> Optional[datetime]:
     for name in EXIF_TAGS:
         if name in tags:
             parsed = _parse_exif_value(str(tags[name]))
-            if is_valid_date(parsed):
+            if _parsed(parsed):
                 return parsed
     return None
 
@@ -121,7 +155,7 @@ class FfprobeReader:
         values += [(s.get("tags") or {}).get("creation_time") for s in data.get("streams", [])]
         for value in values:
             parsed = _parse_iso(value) if value else None
-            if is_valid_date(parsed):
+            if _parsed(parsed):
                 return parsed
         return None
 
@@ -135,7 +169,7 @@ def filename_date(path: Path) -> Optional[datetime]:
             found = datetime(year, month, day, hour, minute, second)
         except ValueError:
             continue
-        if is_valid_date(found):
+        if _parsed(found):
             return found
     return None
 
@@ -148,38 +182,82 @@ def mtime_date(path: Path) -> Optional[datetime]:
         return None
 
 
+class Resolution(NamedTuple):
+    """Esito della cascata: data, fonte e fonti scartate (in ordine di cascata)."""
+
+    date: Optional[datetime]
+    source: DateSource
+    discarded: Tuple[DateSource, ...] = ()
+
+
 class DateResolver:
     """Applica la cascata di determinazione della data a un file.
+
+    Una data è scartata (e si passa alla fonte successiva) se è nel futuro (oltre
+    `clock()` + 1 giorno) o fuori dall'intervallo di anni scelto dall'utente.
 
     Attributi (tutti sostituibili nei test):
         exif: funzione per le foto.
         video: funzione per i video (default: `FfprobeReader`).
         name: funzione sul nome file.
         mtime: funzione sull'mtime.
+        min_year / max_year: intervallo di anni plausibili (None = nessun limite).
+        clock: orologio iniettabile (default `datetime.now`).
     """
 
     def __init__(self, exif: DateFn = exif_date, video: Optional[DateFn] = None,
-                 name: DateFn = filename_date, mtime: DateFn = mtime_date):
+                 name: DateFn = filename_date, mtime: DateFn = mtime_date,
+                 min_year: Optional[int] = None, max_year: Optional[int] = None,
+                 clock: Callable[[], datetime] = datetime.now):
         self.exif = exif
         self.video = video if video is not None else FfprobeReader()
         self.name = name
         self.mtime = mtime
+        self.min_year = min_year
+        self.max_year = max_year
+        self.clock = clock
+
+    @property
+    def has_interval(self) -> bool:
+        """True se l'utente ha impostato almeno un limite sugli anni."""
+        return self.min_year is not None or self.max_year is not None
 
     @property
     def ffprobe_missing(self) -> bool:
         """True se il lettore video ha rilevato che ffprobe non è installato."""
         return bool(getattr(self.video, "missing", False))
 
-    def resolve(self, path: Path) -> Tuple[Optional[datetime], DateSource]:
-        """Restituisce (data, fonte); (None, NONE) se nessun passo dà una data valida."""
+    def _rejection(self, value: datetime, limit: datetime) -> Optional[bool]:
+        """None se la data è accettata; altrimenti True (da registrare) o False (scarto silenzioso)."""
+        floor = self.min_year if self.min_year is not None else MIN_YEAR
+        if value.year < floor:
+            return self.min_year is not None  # sotto il 1971 senza intervallo: come prima
+        if value > limit or (self.max_year is not None and value.year > self.max_year):
+            return True
+        return None
+
+    def resolve_detailed(self, path: Path) -> Resolution:
+        """Cascata completa: `Resolution(data, fonte, fonti scartate)`; (None, NONE) se nulla è valido."""
         steps = []
         if is_photo(path):
             steps.append((self.exif, DateSource.EXIF))
         elif is_video(path):
             steps.append((self.video, DateSource.VIDEO_META))
         steps += [(self.name, DateSource.FILENAME), (self.mtime, DateSource.MTIME)]
+        limit = self.clock() + FUTURE_TOLERANCE
+        discarded = []
         for func, source in steps:
             value = func(path)
-            if is_valid_date(value):
-                return value, source
-        return None, DateSource.NONE
+            if value is None:
+                continue
+            verdict = self._rejection(value, limit)
+            if verdict is None:
+                return Resolution(value, source, tuple(discarded))
+            if verdict:
+                discarded.append(source)
+        return Resolution(None, DateSource.NONE, tuple(discarded))
+
+    def resolve(self, path: Path) -> Tuple[Optional[datetime], DateSource]:
+        """Restituisce (data, fonte); (None, NONE) se nessun passo dà una data valida."""
+        found = self.resolve_detailed(path)
+        return found.date, found.source

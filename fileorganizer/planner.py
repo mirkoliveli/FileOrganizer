@@ -6,6 +6,7 @@ arrivo). `finalize` è rieseguibile: la GUI lo richiama quando cambia l'azione s
 duplicati, perché `sposta` e `tieni entrambi` cambiano i nomi riservati.
 """
 
+import math
 import os
 from datetime import datetime
 from itertools import count
@@ -29,6 +30,38 @@ def _check_cancel(cancel_event) -> None:
     """Solleva `PlanCancelled` se `cancel_event` (threading.Event) è impostato."""
     if cancel_event is not None and cancel_event.is_set():
         raise PlanCancelled()
+
+
+# Date sospette senza intervallo: servono almeno tanti file datati per fidarsi della distribuzione.
+SUSPICIOUS_MIN_DATED = 50
+SUSPICIOUS_MARGIN_YEARS = 2
+
+
+def mark_suspicious(plan: Plan, has_interval: bool) -> None:
+    """Imposta `PlanEntry.suspicious` (i sidecar ereditano quello del principale).
+
+    - con intervallo scelto: sospetto il file per cui almeno una fonte è stata scartata
+      (si è ripiegato su una fonte successiva);
+    - senza intervallo: sospetto il file con data fuori da [anno del 2° percentile - 2,
+      anno del 98° percentile + 2], calcolati sui file principali datati; nessuna
+      segnalazione se sono meno di `SUSPICIOUS_MIN_DATED`.
+    """
+    mains = [e for e in plan.entries if e.role == ROLE_MAIN]
+    low = high = None
+    if not has_interval:
+        years = sorted(e.date.year for e in mains if e.date is not None)
+        if len(years) >= SUSPICIOUS_MIN_DATED:
+            low = years[int(0.02 * (len(years) - 1))] - SUSPICIOUS_MARGIN_YEARS
+            high = years[math.ceil(0.98 * (len(years) - 1))] + SUSPICIOUS_MARGIN_YEARS
+    flag = {}
+    for entry in mains:
+        if has_interval:
+            flag[entry.group_id] = bool(entry.discarded_sources)
+        else:
+            flag[entry.group_id] = (low is not None and entry.date is not None
+                                    and not low <= entry.date.year <= high)
+    for entry in plan.entries:
+        entry.suspicious = flag.get(entry.group_id, False)
 
 
 def resolve_dest(source: Path, dest: Optional[str]) -> Path:
@@ -129,7 +162,8 @@ def _detect_duplicates(entries: List[PlanEntry], dest: Path, hasher, tracker: Ph
 
 def build_plan(source, dest=None, dup_action: DupAction = DupAction.MOVE,
                resolver: Optional[DateResolver] = None, hasher=None,
-               progress_cb: Optional[ProgressFn] = None, cancel_event=None) -> Plan:
+               progress_cb: Optional[ProgressFn] = None, cancel_event=None,
+               min_year: Optional[int] = None, max_year: Optional[int] = None) -> Plan:
     """Scansiona TUTTO `source` (anche `YYYY_MM`, `senza_data`, `duplicati`) e costruisce il piano.
     Non modifica nulla sul disco, salvo la cache degli hash (`.fileorganizer/hash_cache.sqlite3`).
     I file già al posto giusto risultano "già a posto".
@@ -144,10 +178,13 @@ def build_plan(source, dest=None, dup_action: DupAction = DupAction.MOVE,
             4/4 Confronto.
         cancel_event: `threading.Event`; se impostato solleva `PlanCancelled` (anche
             a metà di un file in corso di hash).
+        min_year / max_year: intervallo di anni plausibili (None = nessun limite); usati
+            solo se `resolver` non è passato. Date fuori intervallo: si passa alla
+            fonte successiva.
     """
     source = Path(source)
     dest_root = resolve_dest(source, str(dest) if dest else None)
-    resolver = resolver or DateResolver()
+    resolver = resolver or DateResolver(min_year=min_year, max_year=max_year)
     own_hasher = hasher is None
     hasher = hasher or hashing.default_hasher([source, dest_root])
     tracker = PhaseTracker(progress_cb, 4)
@@ -167,10 +204,12 @@ def build_plan(source, dest=None, dup_action: DupAction = DupAction.MOVE,
         tracker.start(PHASE_DATES, total=total)
         for gid, (main, sidecars) in enumerate(groups):
             _check_cancel(cancel_event)
-            when, how = resolver.resolve(main)
-            plan.entries.append(PlanEntry(main, ROLE_MAIN, gid, when, how))
+            when, how, dropped = resolver.resolve_detailed(main)
+            plan.entries.append(PlanEntry(main, ROLE_MAIN, gid, when, how,
+                                          discarded_sources=dropped))
             for side in sidecars:
-                plan.entries.append(PlanEntry(side, ROLE_SIDECAR, gid, when, how))
+                plan.entries.append(PlanEntry(side, ROLE_SIDECAR, gid, when, how,
+                                              discarded_sources=dropped))
             done += 1 + len(sidecars)
             tracker.advance(done, main)
         unreadable = _detect_duplicates(plan.entries, dest_root, hasher, tracker,
@@ -183,6 +222,7 @@ def build_plan(source, dest=None, dup_action: DupAction = DupAction.MOVE,
                               "(installare il pacchetto ffmpeg).")
         if unreadable:
             plan.notes.append(f"{len(unreadable)} file non leggibili: non confrontati per i duplicati.")
+        mark_suspicious(plan, resolver.has_interval)
         finalize(plan)
         tracker.finish()
     finally:

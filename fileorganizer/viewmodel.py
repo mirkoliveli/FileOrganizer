@@ -6,6 +6,7 @@ così è testabile da terminale; i widget restano un involucro sottile.
 
 from dataclasses import dataclass
 import math
+from pathlib import Path
 from typing import List, Optional, Tuple
 
 from .models import (MODE_DUPLICATES, DateSource, DupAction, EntryStatus, Plan, PlanEntry,
@@ -22,6 +23,14 @@ SOURCE_LABELS = {
     DateSource.FILENAME: "Nome file",
     DateSource.MTIME: "Data modifica",
     DateSource.NONE: "Nessuna",
+}
+
+# Nome breve di una fonte scartata, per l'etichetta "(nome fuori intervallo)".
+DISCARDED_LABELS = {
+    DateSource.EXIF: "EXIF",
+    DateSource.VIDEO_META: "metadati video",
+    DateSource.FILENAME: "nome",
+    DateSource.MTIME: "data modifica",
 }
 
 ACTION_LABELS = {
@@ -48,6 +57,25 @@ class Row:
     values: Tuple[str, ...]
     tags: Tuple[str, ...]
     entry: PlanEntry
+
+
+def source_label(entry: PlanEntry) -> str:
+    """Testo di "Fonte data", con le fonti scartate: "Data modifica (nome fuori intervallo)"."""
+    text = SOURCE_LABELS[entry.date_source]
+    if entry.discarded_sources:
+        names = ", ".join(DISCARDED_LABELS[s] for s in entry.discarded_sources)
+        text += f" ({names} fuori intervallo)"
+    return text
+
+
+def filter_rows(rows: List[Row], only_suspicious: bool = False) -> List[Tuple[int, Row]]:
+    """Righe da mostrare con il loro indice in `plan.entries` (che è l'iid del Treeview).
+
+    Con `only_suspicious` restano solo le righe con la data sospetta; l'indice resta quello
+    originale, così il menu contestuale trova sempre `plan.entries[int(iid)]`.
+    """
+    return [(index, row) for index, row in enumerate(rows)
+            if not only_suspicious or "sospetta" in row.tags]
 
 
 def status_label(entry: PlanEntry) -> str:
@@ -79,14 +107,54 @@ def relative_path(path, *roots) -> str:
     return str(path)
 
 
+def duplicate_indices(plan: Plan, only_suspicious: bool = False) -> List[int]:
+    """Indici (in `plan.entries`) delle righe duplicate principali, rispettando il filtro."""
+    visibili = {index for index, _ in filter_rows(format_rows(plan), only_suspicious)}
+    return [i for i, e in enumerate(plan.entries)
+            if e.is_duplicate and e.role == "main" and i in visibili]
+
+
+def step_index(indices: List[int], current: Optional[int], step: int) -> Optional[int]:
+    """Indice successivo (+1) o precedente (-1) nell'elenco, senza ciclare.
+
+    Se `current` non è nell'elenco (filtro cambiato) si parte dal primo o dall'ultimo.
+    Restituisce None se l'elenco è vuoto o si è alla fine.
+    """
+    if not indices:
+        return None
+    if current not in indices:
+        return indices[0] if step > 0 else indices[-1]
+    pos = indices.index(current) + step
+    return indices[pos] if 0 <= pos < len(indices) else None
+
+
+def file_info_lines(path, size: int, date_text: str, resolution: str, *roots) -> List[str]:
+    """Righe di testo sotto la miniatura: percorso relativo, nome, dimensione, data, risoluzione."""
+    path = Path(path)
+    rel = relative_path(path.parent, *roots)
+    return [f"Percorso: {rel}", f"File: {path.name}", f"Dimensione: {format_size(size)}",
+            f"Data: {date_text}", f"Risoluzione: {resolution or 'n/d'}"]
+
+
+def action_sentence(entry: PlanEntry) -> str:
+    """Frase chiara sull'azione prevista per la copia (duplicato)."""
+    if entry.status == EntryStatus.DELETE:
+        return "Azione prevista: la copia verrà ELIMINATA definitivamente."
+    if entry.status in (EntryStatus.SKIP_DUPLICATE, EntryStatus.IN_PLACE):
+        return "Azione prevista: la copia resta dov'è."
+    if entry.target is not None:
+        return f"Azione prevista: la copia verrà spostata in {entry.target}"
+    return "Azione prevista: nessuna."
+
+
 def format_rows(plan: Plan) -> List[Row]:
     """Una riga per ogni voce del piano; le colonne sono quelle di `COLUMNS`.
 
     I percorsi sono relativi: gli originali alla cartella di origine, i nuovi alla
     destinazione (`.` = la cartella stessa).
 
-    Tag: `dup` per i duplicati, `senzadata` per i file senza data, `elimina` per i file
-    che verranno eliminati.
+    Tag: `dup` per i duplicati, `senzadata` per i file senza data, `sospetta` per le date
+    sospette, `elimina` per i file che verranno eliminati.
     """
     rows: List[Row] = []
     for entry in plan.entries:
@@ -95,6 +163,8 @@ def format_rows(plan: Plan) -> List[Row]:
             tags.append("dup")
         if entry.no_date:
             tags.append("senzadata")
+        if entry.suspicious:
+            tags.append("sospetta")
         if entry.status is EntryStatus.DELETE:
             tags.append("elimina")
         dup_text = ""
@@ -107,7 +177,7 @@ def format_rows(plan: Plan) -> List[Row]:
             entry.source.name,
             relative_path(entry.target.parent, plan.dest_root) if entry.target else "-",
             entry.target.name if entry.target else "-",
-            SOURCE_LABELS[entry.date_source],
+            source_label(entry),
             dup_text,
             status_label(entry),
         )
@@ -243,7 +313,8 @@ def status_text(event: ProgressEvent, estimator: Optional[RateEstimator] = None)
 def summary_text(counts: dict) -> str:
     """Riepilogo su una riga (spostati, saltati, duplicati, senza data, errori).
 
-    Se ci sono eliminazioni aggiunge file eliminati e spazio recuperato.
+    Se ci sono eliminazioni aggiunge file eliminati e spazio recuperato; se ci sono date
+    sospette aggiunge `Sospette: N`.
     """
     text = (f"Spostati: {counts.get('spostati', 0)} | Saltati: {counts.get('saltati', 0)} | "
             f"Duplicati: {counts.get('duplicati', 0)} | Senza data: {counts.get('senza_data', 0)} | "
@@ -251,4 +322,6 @@ def summary_text(counts: dict) -> str:
     if counts.get("eliminati", 0):
         text += (f" | Eliminati: {counts['eliminati']} "
                  f"(spazio: {format_size(counts.get('spazio', 0))})")
+    if counts.get("sospette", 0):
+        text += f" | Sospette: {counts['sospette']}"
     return text

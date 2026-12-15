@@ -21,7 +21,16 @@ python3 -m venv .venv
 ```
 
 - `python3-tk`: interfaccia grafica.
-- `ffmpeg`: fornisce `ffprobe`, usato per la data dei video. Senza, per i video si usano nome file e data di modifica (l'anteprima mostra un avviso).
+- `ffmpeg`: fornisce `ffprobe`, usato per la data dei video, e serve anche per la miniatura dei video nell'anteprima grafica. Senza, per i video si usano nome file e data di modifica (l'anteprima mostra un avviso) e la miniatura è un segnaposto.
+- `Pillow` (in `requirements.txt`, versione fissata): miniature delle immagini nell'anteprima grafica dei duplicati.
+
+### Controllo delle date
+- Le date nel futuro (oltre domani) sono sempre scartate, per tutte le fonti.
+- Facoltativo: **Anni plausibili da/a** nella GUI, oppure `--min-year` / `--max-year` in `organize` e `duplicates`. Una data fuori intervallo viene scartata e si passa alla fonte successiva (EXIF, video, nome file, data di modifica); la colonna "Fonte data" indica cosa è stato scartato (es. "nome fuori intervallo"). Se nessuna fonte è valida il file va in `senza_data/`.
+- Le righe con data **sospetta** hanno il tag arancione (CLI: `(sospetta)`; il riepilogo mostra `Sospette: N` se N > 0) e la casella **Solo date sospette** filtra la tabella. Sospetta = con intervallo, una fonte scartata; senza intervallo, anno fuori da [2º percentile - 2, 98º percentile + 2] (solo se ci sono almeno 50 file datati). I sidecar ereditano il valore del principale.
+
+### Anteprima grafica dei duplicati
+Doppio clic su un duplicato (o "Anteprima grafica…" nel menu contestuale): finestra con originale a sinistra e copia a destra (miniatura, percorso, nome, dimensione, data, risoluzione), azione prevista, pulsanti per cambiarla, "Precedente" / "Successivo" (anche frecce sinistra/destra; Esc chiude). Le miniature si caricano in un thread separato.
 
 ## Uso
 
@@ -67,7 +76,7 @@ Codici di uscita: 0 ok, 1 errori durante l'operazione, 2 uso errato.
 
 ## Regole
 
-- Data: EXIF (`DateTimeOriginal`, poi `CreateDate`) -> metadati video -> data nel nome file -> data di modifica -> cartella `senza_data/`. L'ora è quella scritta nel file, senza conversione di fuso.
+- Data: EXIF (`DateTimeOriginal`, poi `CreateDate`) -> metadati video -> data nel nome file -> data di modifica -> cartella `senza_data/` (le fonti con data futura o fuori dall'intervallo scelto sono saltate). L'ora è quella scritta nel file, senza conversione di fuso.
 - Nome in conflitto: `AAAA_MM_DD.ext`, poi `AAAA_MM_DD_HHMMSS.ext`, poi `..._2`, `_3`. Nessun file viene mai sovrascritto.
 - Sidecar (`.xmp`, `.aae` e il `.MOV` di una Live Photo) seguono il file principale con lo stesso nome base.
 - Duplicati: stesso contenuto (SHA-256), anche rispetto ai file già nella destinazione. Azione predefinita: sposta in `duplicati/`.

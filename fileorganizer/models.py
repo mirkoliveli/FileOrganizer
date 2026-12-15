@@ -7,7 +7,7 @@ from dataclasses import dataclass, field
 from datetime import datetime
 from enum import Enum
 from pathlib import Path
-from typing import Dict, List, Optional
+from typing import Dict, List, Optional, Tuple
 
 
 class PlanCancelled(Exception):
@@ -59,6 +59,9 @@ class PlanEntry:
         role: `main` (foto/video) o `sidecar` (.xmp, .aae, .mov abbinato).
         group_id: identifica il gruppo principale + sidecar che si muove insieme.
         date / date_source: data determinata e relativa fonte (None = senza data).
+        discarded_sources: fonti la cui data è stata scartata (futuro o fuori intervallo),
+            in ordine di cascata.
+        suspicious: True se la data è sospetta (vedi `planner.mark_suspicious`).
         hash: SHA-256 esadecimale (solo file principali).
         size: dimensione in byte (solo modalità "solo duplicati", file principali).
         is_duplicate / duplicate_of: duplicato per contenuto e file di cui è copia.
@@ -79,6 +82,8 @@ class PlanEntry:
     dup_action: Optional[DupAction] = None
     target: Optional[Path] = None
     status: EntryStatus = EntryStatus.MOVE
+    discarded_sources: Tuple["DateSource", ...] = ()
+    suspicious: bool = False
 
     @property
     def no_date(self) -> bool:
@@ -140,6 +145,7 @@ class Plan:
                            if e.status not in (EntryStatus.MOVE, EntryStatus.DELETE)),
             "duplicati": sum(1 for e in mains if e.is_duplicate),
             "senza_data": sum(1 for e in mains if e.no_date),
+            "sospette": sum(1 for e in mains if e.suspicious),
             "errori": 0,
         }
 

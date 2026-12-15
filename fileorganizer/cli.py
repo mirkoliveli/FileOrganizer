@@ -11,6 +11,7 @@ from pathlib import Path
 from typing import List, Optional
 
 from . import journal
+from .dates import parse_year_interval
 from .dedupe import build_dedupe_plan
 from .executor import execute
 from .models import DupAction
@@ -23,6 +24,22 @@ DUP_CHOICES = {"skip": DupAction.SKIP, "move": DupAction.MOVE, "keep": DupAction
                "delete": DupAction.DELETE}
 DEDUPE_CHOICES = {"move": DupAction.MOVE, "delete": DupAction.DELETE}
 DELETE_CONFIRM_WORD = "ELIMINA"
+
+
+def _add_year_options(parser) -> None:
+    """Aggiunge `--min-year` / `--max-year` (testo: la validazione è in `parse_year_interval`)."""
+    parser.add_argument("--min-year", help="anno minimo plausibile: date precedenti vengono "
+                                           "scartate e si passa alla fonte successiva")
+    parser.add_argument("--max-year", help="anno massimo plausibile (come --min-year)")
+
+
+def _years(args, err):
+    """(min, max) dagli argomenti, oppure None dopo aver stampato l'errore su `err`."""
+    try:
+        return parse_year_interval(args.min_year, args.max_year)
+    except ValueError as exc:
+        print(f"Errore: {exc}", file=err)
+        return None
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -38,6 +55,7 @@ def build_parser() -> argparse.ArgumentParser:
                      help="azione sui duplicati (default: move = sposta in duplicati/; "
                           "delete = elimina definitivamente)")
     org.add_argument("--yes", action="store_true", help="non chiedere conferma")
+    _add_year_options(org)
     dup = sub.add_parser("duplicates",
                          help="cerca e gestisce solo i duplicati (analizza tutta la cartella)")
     dup.add_argument("source", help="cartella da analizzare (anche le sottocartelle gestite)")
@@ -45,6 +63,7 @@ def build_parser() -> argparse.ArgumentParser:
                      help="move = sposta in duplicati/ (default); delete = elimina definitivamente")
     dup.add_argument("--dry-run", action="store_true", help="mostra l'anteprima senza toccare nulla")
     dup.add_argument("--yes", action="store_true", help="non chiedere conferma")
+    _add_year_options(dup)
     und = sub.add_parser("undo", help="annulla l'ultima operazione")
     group = und.add_mutually_exclusive_group(required=True)
     group.add_argument("--dest", help="destinazione di cui annullare l'ultima operazione")
@@ -104,8 +123,12 @@ def _print_preview(plan, out) -> None:
     print(f"Origine: {plan.source_root}", file=out)
     print(f"Destinazione: {plan.dest_root}", file=out)
     print(" | ".join(COLUMNS), file=out)
+    date_col = COLUMNS.index("Fonte data")
     for row in format_rows(plan):
-        print(" | ".join(row.values), file=out)
+        values = list(row.values)
+        if "sospetta" in row.tags:
+            values[date_col] += " (sospetta)"
+        print(" | ".join(values), file=out)
     for note in plan.notes:
         print(f"Avviso: {note}", file=out)
 
@@ -126,10 +149,14 @@ def _organize(args, out, err, input_fn) -> int:
     if not source.is_dir():
         print(f"Errore: cartella di origine non trovata: {source}", file=err)
         return 2
+    years = _years(args, err)
+    if years is None:
+        return 2
     dest = resolve_dest(source, args.dest)
     action = DUP_CHOICES[args.duplicates]
     tty = TtyProgress.for_stream(err)
-    plan = build_plan(source, dest, dup_action=action, progress_cb=tty)
+    plan = build_plan(source, dest, dup_action=action, progress_cb=tty,
+                      min_year=years[0], max_year=years[1])
     if tty:
         tty.close()
     print(f"Azione sui duplicati: {args.duplicates}", file=out)
@@ -162,9 +189,13 @@ def _duplicates(args, out, err, input_fn) -> int:
     if not source.is_dir():
         print(f"Errore: cartella non trovata: {source}", file=err)
         return 2
+    years = _years(args, err)
+    if years is None:
+        return 2
     action = DEDUPE_CHOICES[args.action]
     tty = TtyProgress.for_stream(err)
-    plan = build_dedupe_plan(source, action, progress_cb=tty)
+    plan = build_dedupe_plan(source, action, progress_cb=tty,
+                             min_year=years[0], max_year=years[1])
     if tty:
         tty.close()
     print(f"Azione sui duplicati: {args.action}", file=out)

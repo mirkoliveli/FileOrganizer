@@ -24,11 +24,11 @@ from . import hashing
 from .formats import LIVE_PHOTO_EXTENSION
 from .models import (MODE_DUPLICATES, ROLE_MAIN, ROLE_SIDECAR, DateSource, DupAction, Plan,
                      PlanEntry)
-from .planner import _check_cancel, _group_files, finalize
+from .planner import _check_cancel, _group_files, finalize, mark_suspicious
 
 from .progress import PHASE_COMPARE, PHASE_SCAN, PhaseTracker, ProgressFn
 
-Member = Tuple[Path, Optional[datetime], DateSource]
+Member = Tuple[Path, Optional[datetime], DateSource, Tuple[DateSource, ...]]
 
 
 def _keeper_key(member: Member, dups_dir: Path):
@@ -41,7 +41,7 @@ def _keeper_key(member: Member, dups_dir: Path):
     3. nome file più corto;
     4. percorso, per un risultato deterministico.
     """
-    path, when, _source = member
+    path, when = member[0], member[1]
     return (dups_dir in path.parents, when is None, when or datetime.min,
             len(path.name), str(path))
 
@@ -49,7 +49,8 @@ def _keeper_key(member: Member, dups_dir: Path):
 def build_dedupe_plan(source, dup_action: DupAction = DupAction.MOVE,
                       resolver: Optional[DateResolver] = None, hasher=None,
                       progress_cb: Optional[ProgressFn] = None,
-                      cancel_event=None) -> Plan:
+                      cancel_event=None, min_year: Optional[int] = None,
+                      max_year: Optional[int] = None) -> Plan:
     """Cerca i duplicati in `source` (tutto l'albero) e costruisce il piano.
 
     Non modifica nulla sul disco, salvo la cache degli hash
@@ -67,9 +68,12 @@ def build_dedupe_plan(source, dup_action: DupAction = DupAction.MOVE,
         progress_cb: `cb(ProgressEvent)`; fasi 1/3 Scansione, 2/3 Hash, 3/3 Confronto
             (data dei gruppi di duplicati e scelta dell'originale).
         cancel_event: `threading.Event`; se impostato solleva `PlanCancelled`.
+        min_year / max_year: intervallo di anni plausibili (None = nessun limite); usati
+            solo se `resolver` non è passato. Le date fuori intervallo non contano
+            nella scelta dell'originale (si passa alla fonte successiva).
     """
     source = Path(source)
-    resolver = resolver or DateResolver()
+    resolver = resolver or DateResolver(min_year=min_year, max_year=max_year)
     own_hasher = hasher is None
     hasher = hasher or hashing.default_hasher([source])
     tracker = PhaseTracker(progress_cb, 3)
@@ -96,6 +100,7 @@ def build_dedupe_plan(source, dup_action: DupAction = DupAction.MOVE,
     if unreadable:
         plan.notes.append(f"{unreadable} file non leggibili ignorati.")
     plan.notes.extend(getattr(hasher, "notes", []))
+    mark_suspicious(plan, resolver.has_interval)
     finalize(plan)
     tracker.finish()
     return plan
@@ -156,22 +161,23 @@ def _find_duplicates(plan, source, dups_dir, resolver, hasher, tracker, cancel_e
         members: List[Member] = []
         for path in paths:
             _check_cancel(cancel_event)
-            when, how = resolver.resolve(path)
-            members.append((path, when, how))
+            when, how, dropped = resolver.resolve_detailed(path)
+            members.append((path, when, how, dropped))
             resolved += 1
             tracker.advance(resolved, path)
         members.sort(key=lambda m: _keeper_key(m, dups_dir))
         keeper = members[0][0]
-        for path, when, how in members[1:]:
+        for path, when, how, dropped in members[1:]:
             if path in keeper_only or _same_file(path, keeper):
                 continue  # sidecar (segue il suo principale) o hard link: nulla da toccare
             plan.entries.append(PlanEntry(path, ROLE_MAIN, group_id, when, how, hash=digest,
                                           size=sizes[path], is_duplicate=True,
-                                          duplicate_of=keeper))
+                                          duplicate_of=keeper, discarded_sources=dropped))
             for side in sidecars_of[path]:
                 has_sidecars = True
                 plan.entries.append(PlanEntry(side, ROLE_SIDECAR, group_id, when, how,
-                                              is_duplicate=True, duplicate_of=keeper))
+                                              is_duplicate=True, duplicate_of=keeper,
+                                              discarded_sources=dropped))
             group_id += 1
     return skipped_links, unreadable, has_sidecars
 

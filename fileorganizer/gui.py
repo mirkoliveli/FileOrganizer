@@ -14,6 +14,7 @@ Regole di progetto:
 import queue
 import sys
 import threading
+from datetime import datetime
 from pathlib import Path
 from typing import List, Optional
 
@@ -26,14 +27,17 @@ except ImportError:  # python3-tk non installato
     TK_AVAILABLE = False
 
 from . import journal
+from .dates import parse_year_interval
 from .dedupe import build_dedupe_plan
 from .executor import execute
 from .models import MODE_DUPLICATES, MODE_ORGANIZE, DupAction
 from .planner import (PlanCancelled, build_plan, resolve_dest, set_entry_action,
                       set_global_action)
+from .thumbnails import ThumbnailCache
 from .undo import undo
-from .viewmodel import (ACTION_LABELS, COLUMNS, MODE_LABELS, RateEstimator, available_actions,
-                        format_rows, progress_fraction, status_text,
+from .viewmodel import (ACTION_LABELS, COLUMNS, MODE_LABELS, RateEstimator, action_sentence,
+                        available_actions, duplicate_indices, file_info_lines, filter_rows,
+                        step_index, format_rows, progress_fraction, status_text,
                         format_size, summary_text)
 
 UNAVAILABLE_MSG = ("Tkinter non disponibile (installare python3-tk) "
@@ -72,12 +76,20 @@ class App:
         self.dest_var = tk.StringVar()
         self.mode_var = tk.StringVar(value=MODE_LABELS[MODE_ORGANIZE])
         self.dup_var = tk.StringVar(value=ACTION_LABELS[DupAction.MOVE])
+        self.min_year_var = tk.StringVar()
+        self.max_year_var = tk.StringVar()
+        self.only_suspicious_var = tk.BooleanVar(value=False)
         self._estimator = RateEstimator()
         self._bar_indeterminate = False
+        self.thumbs = ThumbnailCache()
+        self._preview_win: Optional["PreviewWindow"] = None
+        self._ffmpeg_warned = False
         self.status_var = tk.StringVar(value="Scegliere la cartella di origine.")
         self._build()
         self.source_var.trace_add("write", self._on_paths_changed)
         self.dest_var.trace_add("write", self._on_paths_changed)
+        self.min_year_var.trace_add("write", self._on_interval_changed)
+        self.max_year_var.trace_add("write", self._on_interval_changed)
         self._refresh_buttons()
         self.root.after(POLL_MS, self._poll)
 
@@ -120,14 +132,25 @@ class App:
                                     values=self._action_labels(MODE_ORGANIZE), width=24)
         self.dup_box.pack(side="left", padx=4)
         self.dup_box.bind("<<ComboboxSelected>>", self._on_global_action)
+        ttk.Label(bar, text="Anni plausibili: da").pack(side="left", padx=(8, 0))
+        self.min_year_entry = ttk.Entry(bar, textvariable=self.min_year_var, width=6)
+        self.min_year_entry.pack(side="left", padx=2)
+        ttk.Label(bar, text="a").pack(side="left")
+        self.max_year_entry = ttk.Entry(bar, textvariable=self.max_year_var, width=6)
+        self.max_year_entry.pack(side="left", padx=2)
         self.preview_btn = ttk.Button(bar, text="Anteprima", command=self._start_preview)
         self.preview_btn.pack(side="left", padx=4)
         self.run_btn = ttk.Button(bar, text="Esegui", command=self._confirm_and_run)
         self.run_btn.pack(side="left", padx=4)
         self.cancel_btn = ttk.Button(bar, text="Interrompi", command=self._cancel_running)
         self.cancel_btn.pack(side="left", padx=4)
-        self.undo_btn = ttk.Button(bar, text="Annulla ultima operazione", command=self._confirm_undo)
-        self.undo_btn.pack(side="right", padx=4)
+        # Seconda riga: filtro e annullamento, così la barra non esce dalla finestra.
+        bar2 = ttk.Frame(self.root, padding=(8, 4, 8, 0))
+        bar2.pack(fill="x")
+        ttk.Checkbutton(bar2, text="Solo date sospette", variable=self.only_suspicious_var,
+                        command=self._fill_tree).pack(side="left")
+        self.undo_btn = ttk.Button(bar2, text="Annulla ultima operazione", command=self._confirm_undo)
+        self.undo_btn.pack(side="right")
 
         frame = ttk.Frame(self.root, padding=8)
         frame.pack(fill="both", expand=True)
@@ -136,12 +159,13 @@ class App:
         self.tree = ttk.Treeview(frame, columns=COLUMNS, show="headings", selectmode="browse")
         # Percorsi e filename si allargano con la finestra; le altre colonne restano fisse.
         layout = ((170, True), (150, True), (170, True), (150, True),
-                  (100, False), (320, False), (150, False))
+                  (190, False), (320, False), (150, False))
         for name, (width, stretch) in zip(COLUMNS, layout):
             self.tree.heading(name, text=name)
             self.tree.column(name, width=width, anchor="w", stretch=stretch)
         self.tree.tag_configure("dup", background="#fff3cd")
         self.tree.tag_configure("senzadata", background="#f8d7da")
+        self.tree.tag_configure("sospetta", background="#ffd8a8")
         self.tree.tag_configure("elimina", background="#f5b7b1")
         vscroll = ttk.Scrollbar(frame, orient="vertical", command=self.tree.yview)
         hscroll = ttk.Scrollbar(frame, orient="horizontal", command=self.tree.xview)
@@ -150,6 +174,7 @@ class App:
         vscroll.grid(row=0, column=1, sticky="ns")
         hscroll.grid(row=1, column=0, sticky="ew")
         self.tree.bind("<Button-3>", self._row_menu)
+        self.tree.bind("<Double-1>", self._on_double_click)
 
         foot = ttk.Frame(self.root, padding=8)
         foot.pack(fill="x")
@@ -190,6 +215,8 @@ class App:
         can_undo = idle and dest is not None and journal.last_log(dest) is not None
         self.undo_btn.state(["!disabled"] if can_undo else ["disabled"])
         self.dup_box.state(["!disabled"] if idle else ["disabled"])
+        for entry in (self.min_year_entry, self.max_year_entry):
+            entry.state(["!disabled"] if idle else ["disabled"])
         self.mode_box.state(["!disabled"] if idle else ["disabled"])
         free_dest = idle and self._mode() == MODE_ORGANIZE
         self.dest_entry.state(["!disabled"] if free_dest else ["disabled"])
@@ -213,6 +240,14 @@ class App:
             self.status_var.set("Percorsi cambiati: generare una nuova anteprima.")
         self._refresh_buttons()
 
+    def _on_interval_changed(self, *_args) -> None:
+        """Cambiando l'intervallo di anni il piano non è più valido, come per i percorsi."""
+        if self.busy is None and self.plan is not None:
+            self.plan = None
+            self._fill_tree()
+            self.status_var.set("Intervallo anni cambiato: generare una nuova anteprima.")
+        self._refresh_buttons()
+
     def _browse(self, var) -> None:
         """Apre il selettore cartella e scrive il risultato nella variabile."""
         chosen = filedialog.askdirectory(initialdir=var.get() or None)
@@ -225,7 +260,7 @@ class App:
         self.tree.delete(*self.tree.get_children())
         if self.plan is None:
             return
-        for index, row in enumerate(format_rows(self.plan)):
+        for index, row in filter_rows(format_rows(self.plan), self.only_suspicious_var.get()):
             self.tree.insert("", "end", iid=str(index), values=row.values, tags=row.tags)
 
     def _start_worker(self, kind: str, task) -> None:
@@ -264,6 +299,13 @@ class App:
         dest = self._dest()
         action = LABEL_TO_ACTION[self.dup_var.get()]
         mode = self._mode()
+        try:
+            min_year, max_year = parse_year_interval(self.min_year_var.get(),
+                                                     self.max_year_var.get())
+        except ValueError as exc:
+            messagebox.showerror("Anni plausibili", str(exc))
+            self.status_var.set(str(exc))
+            return
         self.cancel_event = threading.Event()
         cancel = self.cancel_event
         self.status_var.set("Scansione in corso…")
@@ -272,10 +314,12 @@ class App:
             try:
                 if mode == MODE_DUPLICATES:
                     plan = build_dedupe_plan(source, action, progress_cb=self._progress_cb,
-                                             cancel_event=cancel)
+                                             cancel_event=cancel,
+                                             min_year=min_year, max_year=max_year)
                 else:
                     plan = build_plan(source, dest, dup_action=action,
-                                      progress_cb=self._progress_cb, cancel_event=cancel)
+                                      progress_cb=self._progress_cb, cancel_event=cancel,
+                                      min_year=min_year, max_year=max_year)
             except PlanCancelled:
                 self.messages.put(("plan_cancelled",))
                 return
@@ -303,7 +347,26 @@ class App:
         for action in available_actions(self.plan.mode):
             menu.add_command(label=ACTION_LABELS[action],
                              command=lambda a=action: self._set_row_action(entry, a))
+        menu.add_separator()
+        menu.add_command(label="Anteprima grafica…",
+                         command=lambda: self._open_preview(int(iid)))
         menu.tk_popup(event.x_root, event.y_root)
+
+    def _on_double_click(self, event) -> None:
+        """Doppio clic su un duplicato: apre l'anteprima grafica."""
+        iid = self.tree.identify_row(event.y)
+        if iid and self.plan is not None and not self.busy:
+            entry = self.plan.entries[int(iid)]
+            if entry.is_duplicate and entry.role == "main":
+                self._open_preview(int(iid))
+
+    def _open_preview(self, index: int) -> None:
+        """Apre (o riusa) la finestra di anteprima grafica sulla riga `index`."""
+        if self._preview_win is not None and self._preview_win.alive():
+            self._preview_win.show(index)
+            self._preview_win.top.lift()
+            return
+        self._preview_win = PreviewWindow(self, index)
 
     def _set_row_action(self, entry, action) -> None:
         """Applica l'azione al singolo duplicato e ricalcola l'anteprima."""
@@ -395,6 +458,10 @@ class App:
                 self._set_bar_indeterminate(False)
                 self.progress.configure(maximum=1000, value=int(progress_fraction(event) * 1000))
             return
+        if kind == "thumb":
+            if self._preview_win is not None and self._preview_win.alive():
+                self._preview_win.on_thumb(message[1])
+            return
         self.busy = None
         if kind == "plan":
             self.plan = message[1]
@@ -432,6 +499,171 @@ class App:
         self._set_bar_indeterminate(False)
         self.progress.configure(value=0)
         self._refresh_buttons()
+
+
+class PreviewWindow:
+    """Finestra affiancata: originale a sinistra, copia a destra, con miniature.
+
+    Le miniature si generano in un unico thread di lavoro (I/O sequenziale, adatto ai
+    dischi meccanici); il thread non tocca widget: segnala con un messaggio in coda.
+    """
+
+    def __init__(self, app: "App", index: int):
+        self.app = app
+        self.index = index
+        self.photos: dict = {}  # riferimenti: Tk scarta le PhotoImage non referenziate
+        self.requests: "queue.Queue" = queue.Queue()
+        self.top = tk.Toplevel(app.root)
+        self.top.title("Anteprima duplicato")
+        self.top.transient(app.root)
+        self.top.protocol("WM_DELETE_WINDOW", self.close)
+        self.top.bind("<Escape>", lambda _e: self.close())
+        self.top.bind("<Left>", lambda _e: self.step(-1))
+        self.top.bind("<Right>", lambda _e: self.step(1))
+        self.panels = []
+        sides = ttk.Frame(self.top, padding=8)
+        sides.pack(fill="both", expand=True)
+        for col, title in enumerate(("Originale", "Copia (duplicato)")):
+            sides.columnconfigure(col, weight=1)
+            box = ttk.LabelFrame(sides, text=title, padding=6)
+            box.grid(row=0, column=col, sticky="nsew", padx=4)
+            image = ttk.Label(box, text="Caricamento…", anchor="center", width=45)
+            image.pack()
+            info = ttk.Label(box, justify="left", wraplength=340)
+            info.pack(anchor="w", pady=(6, 0))
+            self.panels.append((image, info))
+        self.action_label = ttk.Label(self.top, wraplength=700, padding=(8, 0))
+        self.action_label.pack(anchor="w")
+        self.notice = ttk.Label(self.top, padding=(8, 0), foreground="#856404")
+        self.notice.pack(anchor="w")
+        buttons = ttk.Frame(self.top, padding=8)
+        buttons.pack(fill="x")
+        ttk.Button(buttons, text="<< Precedente", command=lambda: self.step(-1)).pack(side="left")
+        ttk.Button(buttons, text="Successivo >>", command=lambda: self.step(1)).pack(side="left", padx=4)
+        ttk.Button(buttons, text="Chiudi", command=self.close).pack(side="right")
+        self.actions = ttk.Frame(self.top, padding=(8, 0, 8, 8))
+        self.actions.pack(fill="x")
+        ttk.Button(self.actions, text=DEFAULT_LABEL,
+                   command=lambda: self.apply(None)).pack(side="left", padx=2)
+        for action in available_actions(app.plan.mode):
+            ttk.Button(self.actions, text=ACTION_LABELS[action],
+                       command=lambda a=action: self.apply(a)).pack(side="left", padx=2)
+        threading.Thread(target=self._worker, daemon=True).start()
+        self.show(index)
+        self.top.focus_set()
+
+    def alive(self) -> bool:
+        """True finché la finestra esiste."""
+        return self.top is not None and bool(self.top.winfo_exists())
+
+    def close(self) -> None:
+        """Chiude la finestra e ferma il thread di lavoro."""
+        self.requests.put(None)
+        self.top.destroy()
+        self.app._preview_win = None
+
+    def _worker(self) -> None:
+        """Thread: genera le miniature richieste, una alla volta, e avvisa la GUI."""
+        while True:
+            path = self.requests.get()
+            if path is None:
+                return
+            try:
+                self.app.thumbs.get(path)
+            except Exception:  # mai morire in silenzio: il segnaposto lo gestisce la GUI
+                pass
+            self.app.messages.put(("thumb", path))
+
+    def _indices(self) -> list:
+        """Righe duplicate navigabili, rispettando il filtro attivo."""
+        return duplicate_indices(self.app.plan, self.app.only_suspicious_var.get())
+
+    def step(self, direction: int) -> None:
+        """Passa al duplicato precedente/successivo."""
+        target = step_index(self._indices(), self.index, direction)
+        if target is not None:
+            self.show(target)
+
+    def apply(self, action) -> None:
+        """Imposta l'azione della copia corrente e aggiorna tabella e finestra."""
+        entry = self.app.plan.entries[self.index]
+        self.app._set_row_action(entry, action)
+        self.show(self.index)
+
+    @staticmethod
+    def _date_text(path: Path, entry) -> str:
+        """Data della voce di piano, o data di modifica del file se non nota."""
+        if entry is not None and entry.date is not None:
+            return entry.date.strftime("%Y-%m-%d %H:%M:%S")
+        try:
+            return datetime.fromtimestamp(path.stat().st_mtime).strftime("%Y-%m-%d %H:%M:%S") + " (modifica)"
+        except OSError:
+            return "n/d"
+
+    def _size(self, path: Path, entry) -> int:
+        """Dimensione dal piano se nota, altrimenti dal file."""
+        if entry is not None and entry.size:
+            return entry.size
+        try:
+            return path.stat().st_size
+        except OSError:
+            return 0
+
+    def show(self, index: int) -> None:
+        """Mostra la coppia della riga `index` (miniature in cache subito, altre in attesa)."""
+        plan = self.app.plan
+        self.index = index
+        copy = plan.entries[index]
+        orig_path = copy.duplicate_of
+        orig = next((e for e in plan.entries if e.source == orig_path and e.role == "main"), None)
+        self.paths = (orig_path, copy.source)
+        self.entries = (orig, copy)
+        roots = (plan.source_root, plan.dest_root)
+        pos = self._indices().index(index) + 1 if index in self._indices() else 0
+        self.top.title(f"Anteprima duplicato {pos}/{len(self._indices())}")
+        for (image, info), path, entry in zip(self.panels, self.paths, self.entries):
+            info.configure(text="\n".join(file_info_lines(
+                path, self._size(path, entry), self._date_text(path, entry), "", *roots)))
+            self._paint(path)
+        self.action_label.configure(text=action_sentence(copy))
+        # prefetch della coppia successiva, solo se già non in cache
+        nxt = step_index(self._indices(), index, 1)
+        for path in self.paths:
+            if self.app.thumbs.peek(path) is None:
+                self.requests.put(path)
+        if nxt is not None:
+            nxt_entry = plan.entries[nxt]
+            for path in (nxt_entry.duplicate_of, nxt_entry.source):
+                if path is not None and self.app.thumbs.peek(path) is None:
+                    self.requests.put(path)
+
+    def _paint(self, path: Path) -> None:
+        """Mostra la miniatura se pronta, altrimenti "Caricamento…"."""
+        slot = self.paths.index(path) if path in self.paths else None
+        if slot is None:
+            return
+        image, info = self.panels[slot]
+        thumb = self.app.thumbs.peek(path)
+        if thumb is None:
+            image.configure(image="", text="Caricamento…")
+            return
+        photo = tk.PhotoImage(data=thumb.png)
+        self.photos[slot] = photo
+        image.configure(image=photo, text="")
+        lines = info.cget("text").split("\n")
+        lines = [ln for ln in lines if not ln.startswith("Risoluzione")]
+        lines.append(f"Risoluzione: {thumb.resolution or 'n/d'}")
+        if thumb.placeholder:
+            lines.append(thumb.note)
+        info.configure(text="\n".join(lines))
+        if thumb.ffmpeg_missing and not self.app._ffmpeg_warned:
+            self.app._ffmpeg_warned = True
+            self.notice.configure(text="ffmpeg non è installato: le anteprime dei video non sono disponibili.")
+
+    def on_thumb(self, path: Path) -> None:
+        """Una miniatura è pronta: la mostra se appartiene alla coppia visibile."""
+        if path in self.paths:
+            self._paint(path)
 
 
 def main() -> int:
